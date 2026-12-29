@@ -16,7 +16,17 @@ Photorealistic *POOLS*-inspired indoor poolrooms built in **Unreal Engine 5.9** 
   - Dynamic 4-zone live UE5 `ReverbEffect` switching: `RV_PoolHall_Main`, `RV_BarrelTunnel`, `RV_PlasterHall`, and `RV_SkyPool_Open`.
   - Explicit `SoundAttenuation` wiring (`SA_PoolFootstep`, `SA_PoolSplash`, `SA_SpatialAmbience_Window`, `SA_SpatialAmbience_Tunnel`).
 
-## Quick Start / 快速開始
+## Direct Play (No UE5 Required) / 免裝引擎直接遊玩
+
+Download the standalone **Windows 64-bit Shipping** build from **[GitHub Releases (Latest)](https://github.com/sunjifeng4-pixel/pool-core/releases/latest)**:
+
+1. Download `PoolCore-v1.0.0-Win64.zip` and **extract all files** to a folder.
+2. Double-click `PoolCoreUE5.exe` to play (no Unreal Engine 5.9 installation required; requires Windows 10/11 64-bit + DX12 GPU).
+3. If Windows asks for missing Visual C++ runtime DLLs, run `Engine\Extras\Redist\en-us\vc_redist.x64.exe`.
+
+**Controls / 操作方式**：`WASD` 移動 · `滑鼠` 轉向 · `Space` 跳躍 · `F11` / `Alt+Enter` 切換全螢幕 · `Alt+F4` 離開。
+
+## Open Source Project in UE 5.9 / 開發者開啟專案
 
 1. Install **Unreal Engine 5.9**.
 2. Open `UE5_PoolCore/PoolCoreUE5.uproject` directly in the editor (compiled `Content/` assets are already included in this repository).
