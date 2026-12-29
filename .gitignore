@@ -1,0 +1,24 @@
+# Unreal Engine 5 generated caches, binaries & build logs
+UE5_PoolCore/Saved/
+UE5_PoolCore/Intermediate/
+UE5_PoolCore/DerivedDataCache/
+UE5_PoolCore/Binaries/
+UE5_PoolCore/Build/
+UE5_PoolCore/.vs/
+UE5_PoolCore/*.sln
+UE5_PoolCore/build_log.txt
+
+# Raw source assets (reproducible via tools/ scripts; keep CC0 license manifest tracked)
+UE5_PoolCore/RawAssets/*
+!UE5_PoolCore/RawAssets/Audio/
+UE5_PoolCore/RawAssets/Audio/*
+!UE5_PoolCore/RawAssets/Audio/Sources_CC0/
+UE5_PoolCore/RawAssets/Audio/Sources_CC0/*
+!UE5_PoolCore/RawAssets/Audio/Sources_CC0/LICENSES_CC0.txt
+
+# Python / Node / OS artifacts
+**/__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+Thumbs.db
