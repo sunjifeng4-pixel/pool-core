@@ -564,7 +564,11 @@ function buildArchWall(file, width, depth, height, archW, springZ, segs = 36) {
   b.addBox(hw - pierW / 2, 0, height / 2, pierW, depth, height);
 
   // Spandrel & curved semicircular arch soffit (MatWorld on flat faces, MatCurve on arc-length soffit)
-  const vArcMax = (Math.PI * r) / 160;
+  const vArcTiles = Math.max(1, Math.round((Math.PI * r) / 20));
+  const vArcMax = vArcTiles / 8;
+  const vBase = springZ / 160;
+  const u0 = -hd / 160;
+  const u1 = hd / 160;
   for (let i = 0; i < segs; i++) {
     const a0 = Math.PI - (i / segs) * Math.PI;
     const a1 = Math.PI - ((i + 1) / segs) * Math.PI;
@@ -582,10 +586,10 @@ function buildArchWall(file, width, depth, height, archW, springZ, segs = 36) {
     // Inner curved soffit facing inward toward arch center
     const nx = -Math.cos((a0 + a1) * 0.5);
     const nz = -Math.sin((a0 + a1) * 0.5);
-    const v0 = (i / segs) * vArcMax;
-    const v1 = ((i + 1) / segs) * vArcMax;
+    const v0 = vBase + (i / segs) * vArcMax;
+    const v1 = vBase + ((i + 1) / segs) * vArcMax;
     b.setMat('MatCurve');
-    b.addQuadUV([x0, -hd, z0], [x1, -hd, z1], [x1, hd, z1], [x0, hd, z0], [0, v0], [0, v1], [(hd * 2) / 160, v1], [(hd * 2) / 160, v0], [nx, 0, nz]);
+    b.addQuadUV([x0, -hd, z0], [x1, -hd, z1], [x1, hd, z1], [x0, hd, z0], [u0, v0], [u0, v1], [u1, v1], [u1, v0], [nx, 0, nz]);
   }
   b.save(file);
 }
@@ -726,7 +730,7 @@ function buildAllMeshes() {
       b.setMat('MatCurve');
       b.addQuadUV(
         [ix0, -hd, iz0], [ix1, -hd, iz1], [ix1, hd, iz1], [ix0, hd, iz0],
-        [u0, 0], [u1, 0], [u1, (hd * 2) / 160], [u0, (hd * 2) / 160], nIn
+        [u0, -hd / 160], [u1, -hd / 160], [u1, hd / 160], [u0, hd / 160], nIn
       );
       // Outer perimeter cap
       const omx = (ox0 + ox1) * 0.5, omz = (oz0 + oz1) * 0.5 - cz;
@@ -808,16 +812,18 @@ function buildAllMeshes() {
     b.save('SM_CeilingWell.obj');
   }
 
-  // 5. SM_DarkArchWall.obj (600 x 70 x 480, archW=190, springZ=215, crown=310)
-  buildArchWall('SM_DarkArchWall.obj', 600, 70, 480, 190, 215, 32);
+  // 5. SM_DarkArchWall.obj (600 x 70 x 440, archW=190, springZ=200, crown=295)
+  buildArchWall('SM_DarkArchWall.obj', 600, 70, 440, 190, 200, 32);
 
-  // 6. SM_BarrelTunnel.obj (X: 0..900, outer Y:-320..320 Z:0..380, inner vault spring Z=45 r=230 crown=275)
+  // 6. SM_BarrelTunnel.obj (X: 0..900, outer Y:-320..320 Z:0..380, inner vault spring Z=40 r=230 crown=270)
   {
     const b = new ObjBuilder(160);
-    const len = 900, hyOut = 320, hOut = 380, zSpring = 45, r = 230, segs = 36;
-    const uLen = len / 160;
-    const vArcMax = (Math.PI * r) / 160;
-    // Lower inner vertical walls (Z=0..45)
+    const len = 900, hyOut = 320, hOut = 380, zSpring = 40, r = 230, segs = 36;
+    const u0 = 10 / 160;
+    const u1 = (len + 10) / 160;
+    const vBase = zSpring / 160;
+    const vArcMax = Math.max(1, Math.round((Math.PI * r) / 20)) / 8;
+    // Lower inner vertical walls (Z=0..40)
     b.setMat('MatWorld');
     b.addQuad([0, -r, 0], [len, -r, 0], [len, -r, zSpring], [0, -r, zSpring], [0, 1, 0]);
     b.addQuad([len, r, 0], [0, r, 0], [0, r, zSpring], [len, r, zSpring], [0, -1, 0]);
@@ -825,7 +831,7 @@ function buildAllMeshes() {
     b.addQuad([0, -hyOut, 0], [len, -hyOut, 0], [len, -hyOut, hOut], [0, -hyOut, hOut], [0, -1, 0]);
     b.addQuad([len, hyOut, 0], [0, hyOut, 0], [0, hyOut, hOut], [len, hyOut, hOut], [0, 1, 0]);
     b.addQuad([0, -hyOut, hOut], [len, -hyOut, hOut], [len, hyOut, hOut], [0, hyOut, hOut], [0, 0, 1]);
-    // Front & back lower side piers (Z=0..45)
+    // Front & back lower side piers (Z=0..40)
     for (const [x, nx] of [[0, -1], [len, 1]]) {
       b.addQuad([x, -hyOut, 0], [x, -r, 0], [x, -r, zSpring], [x, -hyOut, zSpring], [nx, 0, 0]);
       b.addQuad([x, r, 0], [x, hyOut, 0], [x, hyOut, zSpring], [x, r, zSpring], [nx, 0, 0]);
@@ -837,10 +843,10 @@ function buildAllMeshes() {
       const a1 = Math.PI - ((i + 1) / segs) * Math.PI;
       const y0 = Math.cos(a0) * r, z0 = zSpring + Math.sin(a0) * r;
       const y1 = Math.cos(a1) * r, z1 = zSpring + Math.sin(a1) * r;
-      const v0 = (i / segs) * vArcMax, v1 = ((i + 1) / segs) * vArcMax;
+      const v0 = vBase + (i / segs) * vArcMax, v1 = vBase + ((i + 1) / segs) * vArcMax;
       const nIn = [0, -Math.cos((a0 + a1) * 0.5), -Math.sin((a0 + a1) * 0.5)];
       b.setMat('MatCurve');
-      b.addQuadUV([0, y0, z0], [len, y0, z0], [len, y1, z1], [0, y1, z1], [0, v0], [uLen, v0], [uLen, v1], [0, v1], nIn);
+      b.addQuadUV([0, y0, z0], [len, y0, z0], [len, y1, z1], [0, y1, z1], [u0, v0], [u1, v0], [u1, v1], [u0, v1], nIn);
       // Front & back curved spandrel fills up to roof Z=380
       b.setMat('MatWorld');
       b.addQuad([0, y0, z0], [0, y1, z1], [0, y1, hOut], [0, y0, hOut], [-1, 0, 0]);
@@ -918,6 +924,56 @@ function buildAllMeshes() {
       }
     }
     b.save('SM_PlasterArchWindowWall.obj');
+  }
+
+  // 8b. SM_EchoDomeCeiling.obj (1400 x 1400 ceiling Z=760..800 + circular oculus drum r=260 Z=760..940 for Room 7)
+  {
+    const b = new ObjBuilder(160);
+    const hx = 700, hy = 700, z0 = 760, z1 = 800, zDrum = 940, r = 260;
+    const angles = buildRectWithHoleAngles(hx, hy, r, 48);
+    const outerPt = (a) => {
+      const dx = Math.cos(a), dy = Math.sin(a);
+      const tx = Math.abs(dx) > 1e-6 ? hx / Math.abs(dx) : 1e9;
+      const ty = Math.abs(dy) > 1e-6 ? hy / Math.abs(dy) : 1e9;
+      const t = Math.min(tx, ty);
+      return [dx * t, dy * t];
+    };
+    const uCircTiles = Math.max(1, Math.round((2 * Math.PI * r) / 20));
+    const uCirc = uCircTiles / 8;
+    const v0 = z0 / 160;
+    const v1 = zDrum / 160;
+    for (let i = 0; i < angles.length; i++) {
+      const a0 = angles[i];
+      const a1 = i + 1 < angles.length ? angles[i + 1] : angles[0] + Math.PI * 2;
+      const ix0 = Math.cos(a0) * r, iy0 = Math.sin(a0) * r;
+      const ix1 = Math.cos(a1) * r, iy1 = Math.sin(a1) * r;
+      const [ox0, oy0] = outerPt(a0);
+      const [ox1, oy1] = outerPt(a1);
+      // Top (+Z) and Bottom (-Z) flat ceiling slab
+      b.setMat('MatWorld');
+      b.addQuad([ix0, iy0, z1], [ox0, oy0, z1], [ox1, oy1, z1], [ix1, iy1, z1], [0, 0, 1]);
+      b.addQuad([ix1, iy1, z0], [ox1, oy1, z0], [ox0, oy0, z0], [ix0, iy0, z0], [0, 0, -1]);
+      // Curved inner oculus drum rising from Z=760 to Z=940 (integer tile circumference!)
+      const u0 = (a0 / (Math.PI * 2)) * uCirc, u1 = (a1 / (Math.PI * 2)) * uCirc;
+      const nIn = [-Math.cos((a0 + a1) * 0.5), -Math.sin((a0 + a1) * 0.5), 0];
+      b.setMat('MatCurve');
+      b.addQuadUV(
+        [ix0, iy0, z0], [ix1, iy1, z0], [ix1, iy1, zDrum], [ix0, iy0, zDrum],
+        [u0, v0], [u1, v0], [u1, v1], [u0, v1], nIn
+      );
+      // Outer drum rim & top lip so looking up from inside shows clean thickness
+      const oxD0 = Math.cos(a0) * (r + 36), oyD0 = Math.sin(a0) * (r + 36);
+      const oxD1 = Math.cos(a1) * (r + 36), oyD1 = Math.sin(a1) * (r + 36);
+      const nOutD = [Math.cos((a0 + a1) * 0.5), Math.sin((a0 + a1) * 0.5), 0];
+      b.setMat('MatWorld');
+      b.addQuad([ix0, iy0, zDrum], [oxD0, oyD0, zDrum], [oxD1, oyD1, zDrum], [ix1, iy1, zDrum], [0, 0, 1]);
+      b.addQuad([oxD0, oyD0, z1], [oxD1, oyD1, z1], [oxD1, oyD1, zDrum], [oxD0, oyD0, zDrum], nOutD);
+      // Outer ceiling slab perimeter cap
+      const omx = (ox0 + ox1) * 0.5, omy = (oy0 + oy1) * 0.5;
+      const nOut = Math.abs(omx / hx) > Math.abs(omy / hy) ? [Math.sign(omx), 0, 0] : [0, Math.sign(omy), 0];
+      b.addQuad([ox0, oy0, z0], [ox1, oy1, z0], [ox1, oy1, z1], [ox0, oy0, z1], nOut);
+    }
+    b.save('SM_EchoDomeCeiling.obj');
   }
 
   // 9. SM_CloudSeaDeck.obj (80x80 single-sided 3D undulating cumulus cloud sea, cutout over Room 6)
@@ -1756,7 +1812,181 @@ function generateAmbienceWav() {
     writeStereoWav(path.join(audioDir, 'S_TunnelDripAmbience.wav'), outL, outR, sr);
   }
 
-  console.log('Generated 4 seamless stereo 48kHz room ambience WAV files');
+  // 5) Open-Air Rain Ambience (16.0s seamless loop — crisp rain sheet + dense raindrop impacts, HPF 160Hz, zero roar)
+  {
+    const dur = 16.0;
+    const frames = Math.floor(sr * dur);
+    const rand = seeded(7103);
+    const pinkL = makePinkNoise(rand), pinkR = makePinkNoise(rand);
+    const outL = new Float32Array(frames);
+    const outR = new Float32Array(frames);
+    const hpL = makeBiquad(sr, 'highpass', 180, 0.707), hpR = makeBiquad(sr, 'highpass', 180, 0.707);
+    const bpBodyL = makeBiquad(sr, 'bandpass', 1450, 0.65), bpBodyR = makeBiquad(sr, 'bandpass', 1520, 0.65);
+    const bpHissL = makeBiquad(sr, 'bandpass', 4800, 0.55), bpHissR = makeBiquad(sr, 'bandpass', 5150, 0.55);
+    const bpBreezeL = makeBiquad(sr, 'bandpass', 420, 0.75), bpBreezeR = makeBiquad(sr, 'bandpass', 460, 0.75);
+
+    for (let i = 0; i < frames; i++) {
+      const t = i / sr;
+      const w = (2 * Math.PI * t) / dur;
+      const swell = 0.88 + 0.08 * Math.sin(w * 2 + 0.3) + 0.04 * Math.cos(w * 5 + 1.1);
+      const gust = 0.72 + 0.28 * Math.sin(w * 1 + 0.7);
+      const pL = pinkL(), pR = pinkR();
+      outL[i] = hpL(bpBodyL(pL) * 0.42 * swell + bpHissL(pL) * 0.34 * swell + bpBreezeL(pL) * 0.09 * gust);
+      outR[i] = hpR(bpBodyR(pR) * 0.42 * swell + bpHissR(pR) * 0.34 * swell + bpBreezeR(pR) * 0.09 * gust);
+    }
+
+    // Dense realistic raindrops hitting open water & stone deck (wrapped seamlessly across loop boundary)
+    for (let d = 0; d < 280; d++) {
+      const st = rand() * dur;
+      const pan = rand() * 1.4 - 0.7;
+      const f0 = 1050 + rand() * 2400;
+      const amp = 0.022 + rand() * 0.048;
+      if (d % 4 === 0) {
+        addDropletImpact(outL, outR, sr, rand, st, f0, amp * 1.15, pan, true);
+      } else {
+        addGranularWaterJet(outL, outR, sr, rand, st, 0.018 + rand() * 0.032, 950, 4200, amp * 0.75, pan, true);
+      }
+    }
+
+    finalizeSeamlessLoop(outL, outR, sr, 0.56);
+    writeStereoWav(path.join(audioDir, 'S_RainOutdoor_Loop.wav'), outL, outR, sr);
+  }
+
+  // 6) Sheltered Indoor Pool-Hall Rain (16.0s seamless loop — muted skylight/window rain + subtle natatorium reverb)
+  {
+    const dur = 16.0;
+    const frames = Math.floor(sr * dur);
+    const rand = seeded(7219);
+    const pinkL = makePinkNoise(rand), pinkR = makePinkNoise(rand);
+    const dryL = new Float32Array(frames);
+    const dryR = new Float32Array(frames);
+    const hpL = makeBiquad(sr, 'highpass', 180, 0.707), hpR = makeBiquad(sr, 'highpass', 180, 0.707);
+    const bpMidL = makeBiquad(sr, 'bandpass', 680, 0.65), bpMidR = makeBiquad(sr, 'bandpass', 720, 0.65);
+    const bpTopL = makeBiquad(sr, 'bandpass', 1650, 0.75), bpTopR = makeBiquad(sr, 'bandpass', 1750, 0.75);
+    const lpL = makeBiquad(sr, 'lowpass', 2400, 0.707), lpR = makeBiquad(sr, 'lowpass', 2400, 0.707);
+
+    for (let i = 0; i < frames; i++) {
+      const t = i / sr;
+      const w = (2 * Math.PI * t) / dur;
+      const swell = 0.86 + 0.09 * Math.sin(w * 2 + 1.2) + 0.05 * Math.cos(w * 3 + 0.4);
+      const pL = pinkL(), pR = pinkR();
+      dryL[i] = lpL(hpL(bpMidL(pL) * 0.46 + bpTopL(pL) * 0.24)) * swell;
+      dryR[i] = lpR(hpR(bpMidR(pR) * 0.46 + bpTopR(pR) * 0.24)) * swell;
+    }
+
+    // Gentle distant skylight/window raindrop taps
+    for (let d = 0; d < 120; d++) {
+      const st = rand() * dur;
+      const pan = rand() * 1.2 - 0.6;
+      addDropletImpact(dryL, dryR, sr, rand, st, 780 + rand() * 1400, 0.014 + rand() * 0.026, pan, true);
+    }
+
+    const [outL, outR] = applyNatatoriumReverb(dryL, dryR, sr, {
+      wet: 0.55,
+      rt60: 2.0,
+      erWet: 0.50,
+      hfDampHz: 3200,
+      preDelayMs: 6.0,
+      wrapLoop: true
+    });
+    finalizeSeamlessLoop(outL, outR, sr, 0.46);
+    writeStereoWav(path.join(audioDir, 'S_RainIndoor_Loop.wav'), outL, outR, sr);
+  }
+
+  // 7) 3 Seeded Distant Rolling Thunder One-Shots (5.0..6.2s, 48kHz stereo)
+  const thunderSpecs = [
+    { name: 'S_Thunder_01.wav', dur: 5.2, seed: 8101, peaks: [[0.18, 0.52, 0.72, -0.20], [1.45, 1.05, 0.54, 0.25], [2.95, 1.25, 0.34, -0.10]] },
+    { name: 'S_Thunder_02.wav', dur: 5.8, seed: 8209, peaks: [[0.14, 0.45, 0.78, 0.18], [1.18, 0.88, 0.62, -0.28], [2.55, 1.15, 0.46, 0.15], [3.85, 1.05, 0.26, -0.12]] },
+    { name: 'S_Thunder_03.wav', dur: 6.2, seed: 8317, peaks: [[0.24, 0.60, 0.68, -0.12], [1.75, 1.18, 0.60, 0.30], [3.40, 1.35, 0.38, -0.22]] }
+  ];
+  for (const sp of thunderSpecs) {
+    const frames = Math.floor(sr * sp.dur);
+    const rand = seeded(sp.seed);
+    const pinkL = makePinkNoise(rand), pinkR = makePinkNoise(rand);
+    const dryL = new Float32Array(frames);
+    const dryR = new Float32Array(frames);
+    const bpCrackL = makeBiquad(sr, 'bandpass', 780, 0.55), bpCrackR = makeBiquad(sr, 'bandpass', 840, 0.55);
+    const lpRollL = makeBiquad(sr, 'lowpass', 250, 0.72), lpRollR = makeBiquad(sr, 'lowpass', 240, 0.72);
+    const hpSubL = makeBiquad(sr, 'highpass', 48, 0.707), hpSubR = makeBiquad(sr, 'highpass', 48, 0.707);
+    let brL = 0, brR = 0;
+
+    for (let i = 0; i < frames; i++) {
+      const t = i / sr;
+      const pL = pinkL(), pR = pinkR();
+      brL = 0.992 * brL + pL * 0.12;
+      brR = 0.992 * brR + pR * 0.12;
+
+      // Crisp distant initial crackle
+      const crackEnv = Math.exp(-t * 3.8) * (0.65 + 0.35 * Math.sin(t * 28.0 + sp.seed * 0.1));
+      const crackL = bpCrackL(pL) * crackEnv * 0.42;
+      const crackR = bpCrackR(pR) * crackEnv * 0.42;
+
+      // Staggered rolling low-mid thunder swells
+      let rollL = 0, rollR = 0;
+      for (const [pkT, pkW, pkAmp, pkPan] of sp.peaks) {
+        const dt = t - pkT;
+        const asym = dt < 0 ? pkW * 0.28 : pkW;
+        const env = Math.exp(-(dt * dt) / Math.max(0.02, asym * asym)) * pkAmp;
+        const gL = 0.5 - pkPan * 0.35;
+        const gR = 0.5 + pkPan * 0.35;
+        rollL += env * gL;
+        rollR += env * gR;
+      }
+      const mod = 0.72 + 0.28 * Math.sin(t * 9.5 + sp.seed) * Math.cos(t * 4.3);
+      dryL[i] = crackL + hpSubL(lpRollL(brL * 2.2 + pL * 0.45)) * rollL * mod;
+      dryR[i] = crackR + hpSubR(lpRollR(brR * 2.2 + pR * 0.45)) * rollR * mod;
+    }
+
+    const [outL, outR] = applyNatatoriumReverb(dryL, dryR, sr, {
+      wet: 0.38,
+      rt60: 2.35,
+      erWet: 0.32,
+      hfDampHz: 2600,
+      preDelayMs: 14.0,
+      wrapLoop: false
+    });
+
+    // Clean fade-in (35ms), fade-out (800ms) to exact zero, DC removal, peak 0.85
+    let mL = 0, mR = 0;
+    for (let i = 0; i < frames; i++) { mL += outL[i]; mR += outR[i]; }
+    mL /= frames; mR /= frames;
+    const fi = Math.floor(0.035 * sr);
+    const fo = Math.floor(0.80 * sr);
+    let pk = 0;
+    for (let i = 0; i < frames; i++) {
+      let w = 1.0;
+      if (i < fi) w = 0.5 * (1 - Math.cos(Math.PI * i / fi));
+      else if (i >= frames - fo) w = 0.5 * (1 + Math.cos(Math.PI * (i - (frames - fo)) / fo));
+      outL[i] = (outL[i] - mL) * w;
+      outR[i] = (outR[i] - mR) * w;
+      pk = Math.max(pk, Math.abs(outL[i]), Math.abs(outR[i]));
+    }
+    // Normalize to 1.0, apply soft tanh drive to lift thunder body RMS, remove residual DC, final peak 0.92
+    const invPk = pk > 1e-6 ? 1.0 / pk : 1.0;
+    const tanhNorm = 1.0 / Math.tanh(2.0);
+    let dL = 0, dR = 0;
+    for (let i = 0; i < frames; i++) {
+      outL[i] = Math.tanh(outL[i] * invPk * 2.0) * tanhNorm;
+      outR[i] = Math.tanh(outR[i] * invPk * 2.0) * tanhNorm;
+      dL += outL[i]; dR += outR[i];
+    }
+    dL /= frames; dR /= frames;
+    let pk2 = 0;
+    for (let i = 0; i < frames; i++) {
+      outL[i] -= dL; outR[i] -= dR;
+      pk2 = Math.max(pk2, Math.abs(outL[i]), Math.abs(outR[i]));
+    }
+    const g = pk2 > 1e-6 ? 0.92 / pk2 : 1.0;
+    for (let i = 0; i < frames; i++) {
+      outL[i] *= g;
+      outR[i] *= g;
+    }
+    outL[0] = 0; outR[0] = 0;
+    outL[frames - 1] = 0; outR[frames - 1] = 0;
+    writeStereoWav(path.join(audioDir, sp.name), outL, outR, sr);
+  }
+
+  console.log('Generated 4 seamless room ambience WAVs + 2 rain loops + 3 thunder WAVs');
 }
 
 // ---------------- 5b. Full-Spectrum Physically-Modeled Water Foley & Barefoot Porcelain Audio ----------------
@@ -2230,15 +2460,21 @@ function generateWaterAndTileAudio() {
 }
 
 const audioOnly = process.argv.includes('--audio-only');
-if (!audioOnly) {
-  generatePorcelain();
-  generatePlaster();
-  generateCloudSea();
-  generatePoolMosaic();
-  generateWaterMaps();
-  writeDrainGrateNormal();
+const meshesOnly = process.argv.includes('--meshes-only');
+if (meshesOnly) {
   buildAllMeshes();
+  console.log('Meshes-only UE5 raw assets ready in:', outRoot);
+} else {
+  if (!audioOnly) {
+    generatePorcelain();
+    generatePlaster();
+    generateCloudSea();
+    generatePoolMosaic();
+    generateWaterMaps();
+    writeDrainGrateNormal();
+    buildAllMeshes();
+  }
+  generateAmbienceWav();
+  generateWaterAndTileAudio();
+  console.log(audioOnly ? 'Audio-only UE5 raw assets ready in:' : 'All UE5 raw assets ready in:', outRoot);
 }
-generateAmbienceWav();
-generateWaterAndTileAudio();
-console.log(audioOnly ? 'Audio-only UE5 raw assets ready in:' : 'All UE5 raw assets ready in:', outRoot);

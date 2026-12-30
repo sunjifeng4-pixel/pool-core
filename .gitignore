@@ -1,4 +1,5 @@
 # Unreal Engine 5 generated caches, binaries & build logs
+/Build/
 UE5_PoolCore/Saved/
 UE5_PoolCore/Intermediate/
 UE5_PoolCore/DerivedDataCache/

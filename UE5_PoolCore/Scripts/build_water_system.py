@@ -183,6 +183,8 @@ def import_all_audio():
         "S_OceanWindowAmbience",
         "S_TunnelDripAmbience",
         "S_WaterWade_Loop",
+        "S_RainOutdoor_Loop",
+        "S_RainIndoor_Loop",
     }
 
     waves = {}
@@ -204,11 +206,12 @@ def import_all_audio():
     _set_prop(waves["S_TunnelDripAmbience"], "attenuation_settings", sa_tunnel)
     editor_lib.save_loaded_asset(waves["S_TunnelDripAmbience"])
 
-    # Create 4 room-accurate ReverbEffect assets (lush glazed-tile indoor swimming-pool acoustics)
+    # Create 5 room-accurate ReverbEffect assets (lush glazed-tile indoor swimming-pool acoustics)
     rv_main = create_reverb_effect("RV_PoolHall_Main", 0.94, 0.95, 0.76, 0.82, 2.55, 0.74, 1.50, 0.016, 1.60, 0.030, 0.97)
     rv_tunnel = create_reverb_effect("RV_BarrelTunnel", 0.98, 0.88, 0.85, 0.86, 3.10, 0.80, 1.85, 0.010, 1.75, 0.022, 0.98)
     rv_plaster = create_reverb_effect("RV_PlasterHall", 0.84, 0.88, 0.58, 0.58, 1.65, 0.55, 1.05, 0.016, 1.20, 0.030, 0.92)
     rv_sky = create_reverb_effect("RV_SkyPool_Open", 0.45, 0.60, 0.16, 0.65, 0.55, 0.45, 0.35, 0.026, 0.25, 0.048, 0.90)
+    rv_dome = create_reverb_effect("RV_PoolHall_EchoDome", 0.92, 0.94, 0.72, 0.68, 5.80, 0.58, 0.95, 0.028, 1.40, 0.055, 0.992)
 
     # Build 8 randomized SoundCues (tight natural pitch bounds for real CC0 water recordings)
     sc_shallow = build_randomized_sound_cue(
@@ -235,6 +238,9 @@ def import_all_audio():
     sc_splash_exit = build_randomized_sound_cue(
         "SC_WaterSplash_Exit", [waves[f"S_WaterSplash_Exit_0{i}"] for i in range(1, 4)], 0.95, 1.05, 0.90, 1.04, sa_splash
     )
+    sc_thunder = build_randomized_sound_cue(
+        "SC_Thunder", [waves[f"S_Thunder_0{i}"] for i in range(1, 4)], 0.90, 1.08, 0.88, 1.04
+    )
 
     return {
         "ambience": waves["S_PoolAmbience"],
@@ -242,6 +248,9 @@ def import_all_audio():
         "ocean_window": waves["S_OceanWindowAmbience"],
         "tunnel_drip": waves["S_TunnelDripAmbience"],
         "wade_loop": waves["S_WaterWade_Loop"],
+        "rain_outdoor": waves["S_RainOutdoor_Loop"],
+        "rain_indoor": waves["S_RainIndoor_Loop"],
+        "thunder": sc_thunder,
         "step_shallow": sc_shallow,
         "step_deep": sc_deep,
         "step_tile": sc_tile,
@@ -258,6 +267,7 @@ def import_all_audio():
         "reverb_tunnel": rv_tunnel,
         "reverb_plaster": rv_plaster,
         "reverb_sky": rv_sky,
+        "reverb_dome": rv_dome,
     }
 
 
@@ -460,9 +470,9 @@ def _add_sphere_component_to_bp(bp, mat, comp_name, scale_xyz, simulate_physics=
         comp.set_collision_profile_name(unreal.Name("PhysicsActor"))
         comp.set_simulate_physics(True)
         comp.set_enable_gravity(True)
-        comp.set_linear_damping(1.8)
-        comp.set_angular_damping(2.0)
-        comp.set_mass_override_in_kg(unreal.Name("None"), 4.0, True)
+        comp.set_linear_damping(1.15)
+        comp.set_angular_damping(1.6)
+        comp.set_mass_override_in_kg(unreal.Name("None"), 2.4, True)
     else:
         comp.set_cast_shadow(False)
         comp.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
@@ -566,8 +576,8 @@ def create_bp_water_splash(droplet_mat):
     return bp
 
 
-# ---------------- Blueprint 2: BP_FloatingBuoy (Archimedes Buoyancy Physics Prop) ----------------
-def create_bp_floating_buoy(buoy_mat):
+# ---------------- Blueprint 2: BP_FloatingBuoy (Archimedes Buoyancy + Wake Push + Ripple Trail) ----------------
+def create_bp_floating_buoy(buoy_mat, bp_water_ctrl=None):
     ensure_dir(BP_PATH)
     full_path = f"{BP_PATH}/BP_FloatingBuoy"
     delete_if_exists(full_path)
@@ -579,23 +589,27 @@ def create_bp_floating_buoy(buoy_mat):
     _add_sphere_component_to_bp(bp, buoy_mat, "BuoyMesh", (0.42, 0.42, 0.42), simulate_physics=True, make_root=True)
     add_var(bp, "WaterZ", "Float", "42.0", "Buoyancy", editable=True)
     add_var(bp, "FloatPhase", "Float", "0.0", "Buoyancy", editable=True)
+    add_var(bp, "RippleCooldown", "Float", "0.0", "Buoyancy")
+    wc_type = f"{BP_PATH}/BP_PoolWaterController Object Reference" if bp_water_ctrl else "Actor Object Reference"
+    add_var(bp, "WaterCtrl", wc_type, None, "Buoyancy", editable=True)
 
     bpt.compile_blueprint(bp, False)
 
     ev_graph = bel.find_event_graph(bp)
     gb = GraphBuilder(bp, ev_graph)
     ev_tk = gb.event("ReceiveTick", 0, 0)
+    dt = (ev_tk, "DeltaSeconds")
 
     g_mesh = gb.get_var("BuoyMesh", 0, 160)
     g_wz = gb.get_var("WaterZ", 0, 260)
     g_ph = gb.get_var("FloatPhase", 0, 340)
 
     gt_sec = gb.node("GameplayStatics.GetTimeSeconds", 0, 420)
-    mul_t = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (gt_sec, None), 2.2, 220, 420)
+    mul_t = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (gt_sec, None), 1.9, 220, 420)
     add_ph = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (mul_t, None), (g_ph, "FloatPhase"), 380, 380)
     sin_w = gb.node("KismetMathLibrary.Sin", 540, 380)
     gb.link(add_ph, None, sin_w, "A")
-    wave_off = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (sin_w, None), 0.0, 700, 380)
+    wave_off = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (sin_w, None), 1.6, 700, 380)
     wave_z = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (g_wz, "WaterZ"), (wave_off, None), 860, 280)
 
     comp_loc = gb.node("SceneComponent.K2_GetComponentLocation", 220, 160)
@@ -609,7 +623,7 @@ def create_bp_floating_buoy(buoy_mat):
     gb.set_val(cl_d, "Min", "0.0")
     gb.set_val(cl_d, "Max", "42.0")
     sub_frac = gb.math_op("KismetMathLibrary.Divide_DoubleDouble", (cl_d, None), 42.0, 1380, 200)
-    up_accel = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (sub_frac, None), 1750.0, 1560, 200)
+    up_accel = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (sub_frac, None), 1780.0, 1560, 200)
     mk_f = gb.node("KismetMathLibrary.MakeVector", 1740, 200)
     gb.link(up_accel, None, mk_f, "Z")
 
@@ -618,7 +632,267 @@ def create_bp_floating_buoy(buoy_mat):
     gb.link(mk_f, None, add_f, "Force")
     gb.set_val(add_f, "bAccelChange", "true")
 
-    gb.flow(ev_tk, add_f)
+    # Smooth player wake push + trailing water ripple emission
+    g_rcd = gb.get_var("RippleCooldown", 2000, 260)
+    rcd_sub = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (g_rcd, "RippleCooldown"), dt, 2180, 260)
+    rcd_cl = gb.math_op("KismetMathLibrary.FMax", (rcd_sub, None), 0.0, 2360, 260)
+    s_rcd = gb.set_var("RippleCooldown", 2240, 0)
+    gb.link(rcd_cl, None, s_rcd, "RippleCooldown")
+
+    get_pc = gb.node("GameplayStatics.GetPlayerCharacter", 2240, 420)
+    gb.set_val(get_pc, "PlayerIndex", "0")
+    iv_pc = gb.node("KismetSystemLibrary.IsValid", 2460, 420)
+    gb.link(get_pc, "ReturnValue", iv_pc, "Object")
+    br_pc = gb.node("|IfThenElse", 2500, 0)
+    gb.link(iv_pc, None, br_pc, "Condition")
+
+    p_loc = gb.node("Actor.K2_GetActorLocation", 2500, 560)
+    gb.link(get_pc, "ReturnValue", p_loc, "self")
+    brk_pl = gb.node("KismetMathLibrary.BreakVector", 2720, 560)
+    gb.link(p_loc, None, brk_pl, "InVec")
+    p_vel = gb.node("Actor.GetVelocity", 2500, 660)
+    gb.link(get_pc, "ReturnValue", p_vel, "self")
+    p_spd = gb.node("KismetMathLibrary.VSizeXY", 2720, 660)
+    gb.link(p_vel, None, p_spd, "A")
+
+    dx = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (brk_loc, "X"), (brk_pl, "X"), 2920, 480)
+    dy = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (brk_loc, "Y"), (brk_pl, "Y"), 2920, 560)
+    dz = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (brk_loc, "Z"), (brk_pl, "Z"), 2920, 640)
+    adz = gb.node("KismetMathLibrary.Abs", 3100, 640)
+    gb.link(dz, None, adz, "A")
+    mk_dxy = gb.node("KismetMathLibrary.MakeVector", 3100, 520)
+    gb.link(dx, None, mk_dxy, "X")
+    gb.link(dy, None, mk_dxy, "Y")
+    d_xy = gb.node("KismetMathLibrary.VSizeXY", 3280, 520)
+    gb.link(mk_dxy, None, d_xy, "A")
+
+    near_a = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (d_xy, None), 120.0, 3460, 460)
+    near_b = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (d_xy, None), 1.0, 3460, 520)
+    near_z = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (adz, None), 160.0, 3460, 580)
+    p_mov = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (p_spd, None), 35.0, 3460, 640)
+    p_ab = gb.math_op("KismetMathLibrary.BooleanAND", (near_a, None), (near_b, None), 3640, 490)
+    p_zc = gb.math_op("KismetMathLibrary.BooleanAND", (near_z, None), (p_mov, None), 3640, 600)
+    push_ok = gb.math_op("KismetMathLibrary.BooleanAND", (p_ab, None), (p_zc, None), 3800, 540)
+
+    br_push = gb.node("|IfThenElse", 2780, 0)
+    gb.link(push_ok, None, br_push, "Condition")
+    safe_d = gb.math_op("KismetMathLibrary.FMax", (d_xy, None), 1.0, 3460, 740)
+    nx = gb.math_op("KismetMathLibrary.Divide_DoubleDouble", (dx, None), (safe_d, None), 3640, 740)
+    ny = gb.math_op("KismetMathLibrary.Divide_DoubleDouble", (dy, None), (safe_d, None), 3640, 820)
+    fx = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (nx, None), 680.0, 3820, 740)
+    fy = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (ny, None), 680.0, 3820, 820)
+    mk_pf = gb.node("KismetMathLibrary.MakeVector", 4000, 760)
+    gb.link(fx, None, mk_pf, "X")
+    gb.link(fy, None, mk_pf, "Y")
+    add_pf = gb.node("PrimitiveComponent.AddForce", 3060, -140)
+    gb.link(g_mesh, "BuoyMesh", add_pf, "self")
+    gb.link(mk_pf, None, add_pf, "Force")
+    gb.set_val(add_pf, "bAccelChange", "true")
+
+    # Emit ripple if moving fast enough on the player's floor & within 1500 cm
+    gb.flow(ev_tk, add_f, s_rcd, br_pc)
+    gb.link(br_pc, "then", br_push, None)
+    gb.link(br_push, "then", add_pf, None)
+
+    if bp_water_ctrl is not None:
+        g_wc = gb.get_var("WaterCtrl", 3360, 260)
+        iv_wc = gb.node("KismetSystemLibrary.IsValid", 3560, 260)
+        gb.link(g_wc, "WaterCtrl", iv_wc, "Object")
+        b_lin = gb.node("Actor.GetVelocity", 3360, 340)
+        b_spd = gb.node("KismetMathLibrary.VSizeXY", 3600, 340)
+        gb.link(b_lin, "ReturnValue", b_spd, "A")
+        b_fast = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (b_spd, None), 48.0, 3780, 340)
+        cd_ok = gb.math_op("KismetMathLibrary.LessEqual_DoubleDouble", (s_rcd, "Output_Get"), 0.001, 3780, 260)
+        in_rng = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (d_xy, None), 1500.0, 3780, 180)
+        wd_z = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (g_wz, "WaterZ"), (brk_pl, "Z"), 3780, 100)
+        awd_z = gb.node("KismetMathLibrary.Abs", 3940, 100)
+        gb.link(wd_z, None, awd_z, "A")
+        same_fl = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (awd_z, None), 250.0, 4100, 100)
+        r_a = gb.math_op("KismetMathLibrary.BooleanAND", (iv_wc, None), (b_fast, None), 3960, 300)
+        r_b = gb.math_op("KismetMathLibrary.BooleanAND", (cd_ok, None), (in_rng, None), 3960, 200)
+        r_c = gb.math_op("KismetMathLibrary.BooleanAND", (r_a, None), (r_b, None), 4140, 250)
+        r_ok = gb.math_op("KismetMathLibrary.BooleanAND", (r_c, None), (same_fl, None), 4300, 200)
+
+        br_rip = gb.node("|IfThenElse", 3420, 0)
+        gb.link(add_pf, None, br_rip, None)
+        gb.link(br_push, "else", br_rip, None)
+        gb.link(r_ok, None, br_rip, "Condition")
+
+        emit_b = gb.node(f"{BP_PATH}/BP_PoolWaterController.EmitRipple", 3720, -40)
+        gb.link(g_wc, "WaterCtrl", emit_b, "self")
+        gb.link(brk_loc, "X", emit_b, "X")
+        gb.link(brk_loc, "Y", emit_b, "Y")
+        gb.set_val(emit_b, "Strength", "0.62")
+        s_rcd2 = gb.set_var("RippleCooldown", 4020, -40)
+        gb.set_val(s_rcd2, "RippleCooldown", "0.48")
+        gb.link(br_rip, "then", emit_b, None)
+        gb.flow(emit_b, s_rcd2)
+
+    compile_and_save_bp(bp)
+    return bp
+
+
+# ---------------- Blueprint 2b: BP_CeilingDrip (Ambient Ceiling Droplets + Ripple) ----------------
+def create_bp_ceiling_drip(droplet_mat, audio_map, bp_water_ctrl):
+    ensure_dir(BP_PATH)
+    full_path = f"{BP_PATH}/BP_CeilingDrip"
+    delete_if_exists(full_path)
+
+    bp = bpt.create(BP_PATH, "BP_CeilingDrip", unreal.Actor)
+    if bp is None:
+        raise RuntimeError("Failed to create BP_CeilingDrip")
+
+    _add_sphere_component_to_bp(bp, droplet_mat, "DropletMesh", (0.032, 0.032, 0.048), simulate_physics=False)
+    add_var(bp, "StartZ", "Float", "380.0", "Drip", editable=True)
+    add_var(bp, "WaterZ", "Float", "42.0", "Drip", editable=True)
+    add_var(bp, "DropInterval", "Float", "4.5", "Drip", editable=True)
+    add_var(bp, "WaterCtrl", f"{BP_PATH}/BP_PoolWaterController Object Reference", None, "Drip", editable=True)
+    add_var(bp, "DripSound", "SoundBase Object Reference", None, "Drip", editable=True)
+    add_var(bp, "DripAtten", "SoundAttenuation Object Reference", None, "Drip", editable=True)
+    add_var(bp, "Timer", "Float", "2.0", "DripState")
+    add_var(bp, "bFalling", "Boolean", "false", "DripState")
+    add_var(bp, "FallTime", "Float", "0.0", "DripState")
+
+    bpt.compile_blueprint(bp, False)
+    cdo = unreal.get_default_object(bp.generated_class())
+    cdo.set_editor_property("DripSound", audio_map["step_shallow"])
+    cdo.set_editor_property("DripAtten", audio_map["sa_footstep"])
+
+    ev_graph = bel.find_event_graph(bp)
+    gb = GraphBuilder(bp, ev_graph)
+    ev_tk = gb.event("ReceiveTick", 0, 0)
+    dt = (ev_tk, "DeltaSeconds")
+
+    g_dm = gb.get_var("DropletMesh", 0, 180)
+    g_fall = gb.get_var("bFalling", 0, 260)
+    g_sz = gb.get_var("StartZ", 0, 340)
+    g_wz = gb.get_var("WaterZ", 0, 420)
+    g_int = gb.get_var("DropInterval", 0, 500)
+    act_loc = gb.node("Actor.K2_GetActorLocation", 220, 420)
+    brk_al = gb.node("KismetMathLibrary.BreakVector", 420, 420)
+    gb.link(act_loc, None, brk_al, "InVec")
+
+    br_fall = gb.node("|IfThenElse", 260, 0)
+    gb.link(ev_tk, "then", br_fall, None)
+    gb.link(g_fall, "bFalling", br_fall, "Condition")
+
+    # NOT falling: count down timer and hide mesh
+    g_tmr = gb.get_var("Timer", 340, 220)
+    tmr_sub = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (g_tmr, "Timer"), dt, 520, 220)
+    s_tmr = gb.set_var("Timer", 560, 140)
+    gb.link(tmr_sub, None, s_tmr, "Timer")
+    vis_f = gb.node("SceneComponent.SetVisibility", 820, 140)
+    gb.link(g_dm, "DropletMesh", vis_f, "self")
+    gb.set_val(vis_f, "bNewVisibility", "false")
+    tmr_go = gb.math_op("KismetMathLibrary.LessEqual_DoubleDouble", (s_tmr, "Output_Get"), 0.0, 820, 260)
+    br_go = gb.node("|IfThenElse", 1080, 140)
+    gb.link(tmr_go, None, br_go, "Condition")
+    s_f_t = gb.set_var("bFalling", 1340, 140)
+    gb.set_val(s_f_t, "bFalling", "true")
+    s_ft0 = gb.set_var("FallTime", 1560, 140)
+    gb.set_val(s_ft0, "FallTime", "0.0")
+    vis_t = gb.node("SceneComponent.SetVisibility", 1780, 140)
+    gb.link(g_dm, "DropletMesh", vis_t, "self")
+    gb.set_val(vis_t, "bNewVisibility", "true")
+    mk_top = gb.node("KismetMathLibrary.MakeVector", 1780, 320)
+    gb.link(brk_al, "X", mk_top, "X")
+    gb.link(brk_al, "Y", mk_top, "Y")
+    gb.link(g_sz, "StartZ", mk_top, "Z")
+    mv_top = gb.node("Actor.K2_SetActorLocation", 2040, 140)
+    gb.link(mk_top, None, mv_top, "NewLocation")
+    gb.set_val(mv_top, "bSweep", "false")
+    gb.set_val(mv_top, "bTeleport", "true")
+    gb.link(br_fall, "else", s_tmr, None)
+    gb.flow(s_tmr, vis_f, br_go)
+    gb.link(br_go, "then", s_f_t, None)
+    gb.flow(s_f_t, s_ft0, vis_t, mv_top)
+
+    # Falling: advance gravity parabola z = StartZ - 490 * t^2
+    g_ft = gb.get_var("FallTime", 340, -180)
+    ft_add = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (g_ft, "FallTime"), dt, 520, -180)
+    s_ft = gb.set_var("FallTime", 560, -80)
+    gb.link(ft_add, None, s_ft, "FallTime")
+    ft2 = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (s_ft, "Output_Get"), (s_ft, "Output_Get"), 740, -220)
+    dz_f = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (ft2, None), 490.0, 900, -220)
+    cur_z = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (g_sz, "StartZ"), (dz_f, None), 1060, -220)
+    mk_cur = gb.node("KismetMathLibrary.MakeVector", 1060, -320)
+    gb.link(brk_al, "X", mk_cur, "X")
+    gb.link(brk_al, "Y", mk_cur, "Y")
+    gb.link(cur_z, None, mk_cur, "Z")
+    mv_cur = gb.node("Actor.K2_SetActorLocation", 840, -80)
+    gb.link(mk_cur, None, mv_cur, "NewLocation")
+    gb.set_val(mv_cur, "bSweep", "false")
+    gb.set_val(mv_cur, "bTeleport", "true")
+
+    hit_w = gb.math_op("KismetMathLibrary.LessEqual_DoubleDouble", (cur_z, None), (g_wz, "WaterZ"), 1240, -220)
+    br_hit = gb.node("|IfThenElse", 1120, -80)
+    gb.link(hit_w, None, br_hit, "Condition")
+
+    s_f_f = gb.set_var("bFalling", 1380, -80)
+    gb.set_val(s_f_f, "bFalling", "false")
+    vis_h = gb.node("SceneComponent.SetVisibility", 1600, -80)
+    gb.link(g_dm, "DropletMesh", vis_h, "self")
+    gb.set_val(vis_h, "bNewVisibility", "false")
+    i_min = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (g_int, "DropInterval"), 0.72, 1600, -240)
+    i_max = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (g_int, "DropInterval"), 1.35, 1600, -320)
+    r_tmr = gb.node("KismetMathLibrary.RandomFloatInRange", 1780, -280)
+    gb.link(i_min, None, r_tmr, "Min")
+    gb.link(i_max, None, r_tmr, "Max")
+    s_tmr_r = gb.set_var("Timer", 1860, -80)
+    gb.link(r_tmr, None, s_tmr_r, "Timer")
+
+    mk_hit = gb.node("KismetMathLibrary.MakeVector", 1860, -200)
+    gb.link(brk_al, "X", mk_hit, "X")
+    gb.link(brk_al, "Y", mk_hit, "Y")
+    gb.link(g_wz, "WaterZ", mk_hit, "Z")
+    g_ds = gb.get_var("DripSound", 2040, -260)
+    g_da = gb.get_var("DripAtten", 2040, -340)
+    r_pt = gb.node("KismetMathLibrary.RandomFloatInRange", 2040, -420)
+    gb.set_val(r_pt, "Min", "1.55")
+    gb.set_val(r_pt, "Max", "1.85")
+    ps_drip = gb.node("GameplayStatics.PlaySoundAtLocation", 2140, -80)
+    gb.link(g_ds, "DripSound", ps_drip, "Sound")
+    gb.link(g_da, "DripAtten", ps_drip, "AttenuationSettings")
+    gb.link(mk_hit, None, ps_drip, "Location")
+    gb.set_val(ps_drip, "VolumeMultiplier", "0.18")
+    gb.link(r_pt, None, ps_drip, "PitchMultiplier")
+
+    # Emit ripple only if player is nearby on same floor
+    g_wc = gb.get_var("WaterCtrl", 2420, -240)
+    iv_wc = gb.node("KismetSystemLibrary.IsValid", 2620, -240)
+    gb.link(g_wc, "WaterCtrl", iv_wc, "Object")
+    get_pc = gb.node("GameplayStatics.GetPlayerCharacter", 2420, -340)
+    gb.set_val(get_pc, "PlayerIndex", "0")
+    iv_pc = gb.node("KismetSystemLibrary.IsValid", 2620, -340)
+    gb.link(get_pc, "ReturnValue", iv_pc, "Object")
+    pl_l = gb.node("Actor.K2_GetActorLocation", 2620, -440)
+    gb.link(get_pc, "ReturnValue", pl_l, "self")
+    sub_pl = gb.math_op("KismetMathLibrary.Subtract_VectorVector", (pl_l, None), (mk_hit, None), 2840, -440)
+    dist_xy = gb.node("KismetMathLibrary.VSizeXY", 3020, -440)
+    gb.link(sub_pl, None, dist_xy, "A")
+    brk_sp = gb.node("KismetMathLibrary.BreakVector", 3020, -360)
+    gb.link(sub_pl, None, brk_sp, "InVec")
+    adz_p = gb.node("KismetMathLibrary.Abs", 3180, -360)
+    gb.link(brk_sp, "Z", adz_p, "A")
+    ok_d = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (dist_xy, None), 1600.0, 3220, -440)
+    ok_z = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (adz_p, None), 250.0, 3360, -360)
+    ok_1 = gb.math_op("KismetMathLibrary.BooleanAND", (iv_wc, None), (iv_pc, None), 2820, -280)
+    ok_2 = gb.math_op("KismetMathLibrary.BooleanAND", (ok_d, None), (ok_z, None), 3520, -400)
+    ok_rip = gb.math_op("KismetMathLibrary.BooleanAND", (ok_1, None), (ok_2, None), 3680, -300)
+    br_rip = gb.node("|IfThenElse", 2460, -80)
+    gb.link(ok_rip, None, br_rip, "Condition")
+    emit_d = gb.node(f"{BP_PATH}/BP_PoolWaterController.EmitRipple", 2740, -80)
+    gb.link(g_wc, "WaterCtrl", emit_d, "self")
+    gb.link(brk_al, "X", emit_d, "X")
+    gb.link(brk_al, "Y", emit_d, "Y")
+    gb.set_val(emit_d, "Strength", "0.52")
+
+    gb.link(br_fall, "then", s_ft, None)
+    gb.flow(s_ft, mv_cur, br_hit)
+    gb.link(br_hit, "then", s_f_f, None)
+    gb.flow(s_f_f, vis_h, s_tmr_r, ps_drip, br_rip)
+    gb.link(br_rip, "then", emit_d, None)
+
     compile_and_save_bp(bp)
     return bp
 
@@ -632,6 +906,7 @@ WATER_SLOTS = [
     ("WaterActorRoom4", "WaterMID_Room4"),
     ("WaterActorRoom5", "WaterMID_Room5"),
     ("WaterActorSouth", "WaterMID_South"),
+    ("WaterActorRoom7", "WaterMID_Room7"),
 ]
 
 
@@ -646,8 +921,12 @@ def create_bp_water_controller(audio_map, bp_splash):
 
     # State & component refs
     add_var(bp, "PlayerChar", "Character Object Reference", None, "WaterState")
+    add_var(bp, "PlayerCtrl", "PlayerController Object Reference", None, "WaterState")
     add_var(bp, "MoveComp", "CharacterMovementComponent Object Reference", None, "WaterState")
     add_var(bp, "CamComp", "CameraComponent Object Reference", None, "WaterState")
+    add_var(bp, "bCameraBobEnabled", "Boolean", "true", "Settings", editable=True)
+    add_var(bp, "bMenuOpen", "Boolean", "false", "Settings", editable=True)
+    add_var(bp, "CurrentCrouchZ", "Float", "0.0", "WaterState")
     add_var(bp, "WadeAudioComp", "AudioComponent Object Reference", None, "WaterState")
     add_var(bp, "IndoorAmbComp", "AudioComponent Object Reference", None, "WaterState")
     add_var(bp, "SkyAmbComp", "AudioComponent Object Reference", None, "WaterState")
@@ -665,6 +944,7 @@ def create_bp_water_controller(audio_map, bp_splash):
     add_var(bp, "SmoothVelY", "Float", "0.0", "WaterState")
     add_var(bp, "bWasMovingInWater", "Boolean", "false", "WaterState")
     add_var(bp, "MoveRippleCooldown", "Float", "0.0", "WaterState")
+    add_var(bp, "bIsUpperFloor", "Boolean", "false", "WaterState")
     add_var(bp, "bWasInWater", "Boolean", "false", "WaterState")
     add_var(bp, "bWasFalling", "Boolean", "false", "WaterState")
     add_var(bp, "PrevVelZ", "Float", "0.0", "WaterState")
@@ -675,6 +955,9 @@ def create_bp_water_controller(audio_map, bp_splash):
     add_var(bp, "CurrentBobZ", "Float", "0.0", "WaterState")
     add_var(bp, "CurrentSwayY", "Float", "0.0", "WaterState")
     add_var(bp, "PlungeDipZ", "Float", "0.0", "WaterState")
+    add_var(bp, "SpawnLocation", "Vector", None, "Respawn", editable=True)
+    add_var(bp, "SpawnRotation", "Rotator", None, "Respawn", editable=True)
+    add_var(bp, "FallRespawnZ", "Float", "-380.0", "Respawn", editable=True)
 
     # Direct scene water actor references across all 6 rooms so MIDs drive live ripples everywhere!
     for actor_var, _ in WATER_SLOTS:
@@ -697,6 +980,7 @@ def create_bp_water_controller(audio_map, bp_splash):
     add_var(bp, "ReverbTunnel", "ReverbEffect Object Reference", None, "WaterAudio", editable=True)
     add_var(bp, "ReverbPlaster", "ReverbEffect Object Reference", None, "WaterAudio", editable=True)
     add_var(bp, "ReverbSky", "ReverbEffect Object Reference", None, "WaterAudio", editable=True)
+    add_var(bp, "ReverbDome", "ReverbEffect Object Reference", None, "WaterAudio", editable=True)
     add_var(bp, "AttenFootstep", "SoundAttenuation Object Reference", None, "WaterAudio", editable=True)
     add_var(bp, "AttenSplash", "SoundAttenuation Object Reference", None, "WaterAudio", editable=True)
 
@@ -740,9 +1024,12 @@ def create_bp_water_controller(audio_map, bp_splash):
     cdo.set_editor_property("ReverbTunnel", audio_map["reverb_tunnel"])
     cdo.set_editor_property("ReverbPlaster", audio_map["reverb_plaster"])
     cdo.set_editor_property("ReverbSky", audio_map["reverb_sky"])
+    cdo.set_editor_property("ReverbDome", audio_map["reverb_dome"])
     cdo.set_editor_property("AttenFootstep", audio_map["sa_footstep"])
     cdo.set_editor_property("AttenSplash", audio_map["sa_splash"])
     cdo.set_editor_property("SplashActorClass", bp_splash.generated_class())
+    cdo.set_editor_property("SpawnLocation", unreal.Vector(-440.0, 440.0, 125.0))
+    cdo.set_editor_property("SpawnRotation", unreal.Rotator(roll=0.0, pitch=0.0, yaw=-45.0))
 
     _build_fn_set_water_param(bp, g_set_s, is_vector=False)
     _build_fn_set_water_param(bp, g_set_v, is_vector=True)
@@ -784,11 +1071,17 @@ def _build_fn_emit_ripple(bp, graph):
     entry, _ = _get_fn_entry_and_return(graph)
 
     g_time = gb.get_var("SimTime", 0, 220)
+    g_up = gb.get_var("bIsUpperFloor", 0, 300)
+    neg_s = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (entry, "Strength"), -1.0, 0, 380)
+    sgn_s = gb.node("KismetMathLibrary.SelectFloat", 110, 320)
+    gb.link(neg_s, None, sgn_s, "A")
+    gb.link(entry, "Strength", sgn_s, "B")
+    gb.link(g_up, "bIsUpperFloor", sgn_s, "bPickA")
     mk_col = gb.node("make LinearColor", 220, 140)
     gb.link(entry, "X", mk_col, "R")
     gb.link(entry, "Y", mk_col, "G")
     gb.link(g_time, "SimTime", mk_col, "B")
-    gb.link(entry, "Strength", mk_col, "A")
+    gb.link(sgn_s, None, mk_col, "A")
 
     g_slot = gb.get_var("RippleSlot", 220, 340)
     sw = gb.node("|SwitchInteger", 440, 0)
@@ -942,6 +1235,11 @@ def _build_fn_ensure_init(bp, graph):
     s_char = gb.set_var("PlayerChar", 1160, 0)
     gb.link(get_pc, None, s_char, "PlayerChar")
 
+    get_pctrl = gb.node("GameplayStatics.GetPlayerController", 1160, 260)
+    gb.set_val(get_pctrl, "PlayerIndex", "0")
+    s_pctrl = gb.set_var("PlayerCtrl", 1300, -140)
+    gb.link(get_pctrl, "ReturnValue", s_pctrl, "PlayerCtrl")
+
     g_cmc = gb.node("Character.CharacterMovement", 1160, 180)
     gb.link(s_char, "Output_Get", g_cmc, "self")
     s_cmc = gb.set_var("MoveComp", 1420, 0)
@@ -1027,7 +1325,7 @@ def _build_fn_ensure_init(bp, graph):
     gb.set_val(ret_ok, "bReady", "true")
 
     gb.link(br_found, "then", s_char, None)
-    gb.flow(s_char, s_cmc, cast_cam, s_cam, s_by, s_bz)
+    gb.flow(s_char, s_pctrl, s_cmc, cast_cam, s_cam, s_by, s_bz)
     gb.flow(sp_wade, s_wade, sp_iamb, s_iamb, sp_samb, s_samb, s_init, ret_ok)
 
 
@@ -1078,6 +1376,9 @@ def _build_ev_tick(bp, graph):
     gb.link(is_fall, None, not_fall, "A")
 
     # Water depth geometry (Main Z=42, Upper SkyPool Z=554 when Z>540 & X<625 & Y<-555)
+    is_upper = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (brk_loc, "Z"), 350.0, 1400, 20)
+    s_upper = gb.set_var("bIsUpperFloor", 1260, -180)
+    gb.link(is_upper, None, s_upper, "bIsUpperFloor")
     gt_sky_z = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (brk_loc, "Z"), 540.0, 1400, 90)
     lt_sky_x = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (brk_loc, "X"), 625.0, 1400, 160)
     lt_sky_y = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (brk_loc, "Y"), -555.0, 1400, 220)
@@ -1096,10 +1397,12 @@ def _build_ev_tick(bp, graph):
     gb.set_val(cl_d, "Max", "200.0")
 
     ge_north = gb.math_op("KismetMathLibrary.GreaterEqual_DoubleDouble", (brk_loc, "Y"), -2500.0, 1600, 290)
+    above_void = gb.math_op("KismetMathLibrary.GreaterEqual_DoubleDouble", (feet_z, None), -55.0, 1780, 290)
+    valid_w_bounds = gb.math_op("KismetMathLibrary.BooleanAND", (ge_north, None), (above_void, None), 1960, 290)
     sub_d = gb.node("KismetMathLibrary.SelectFloat", 2140, 220)
     gb.link(cl_d, None, sub_d, "A")
     gb.set_val(sub_d, "B", "0.0")
-    gb.link(ge_north, None, sub_d, "bPickA")
+    gb.link(valid_w_bounds, None, sub_d, "bPickA")
 
     in_water = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (sub_d, None), 2.0, 2320, 160)
     div_da = gb.math_op("KismetMathLibrary.Divide_DoubleDouble", (sub_d, None), 95.0, 2320, 260)
@@ -1187,10 +1490,14 @@ def _build_ev_tick(bp, graph):
     gb.set_val(wp_da, "ParamName", "SubmersionAlpha")
     gb.link(depth_a, None, wp_da, "Value")
 
+    shader_wz = gb.node("KismetMathLibrary.SelectFloat", 2680, 320)
+    gb.set_val(shader_wz, "A", "554.0")
+    gb.set_val(shader_wz, "B", "42.0")
+    gb.link(is_upper, None, shader_wz, "bPickA")
     mk_ppos = gb.node("make LinearColor", 2860, 340)
     gb.link(brk_loc, "X", mk_ppos, "R")
     gb.link(brk_loc, "Y", mk_ppos, "G")
-    gb.link(wz, None, mk_ppos, "B")
+    gb.link(shader_wz, None, mk_ppos, "B")
     gb.link(s_wake, "Output_Get", mk_ppos, "A")
     wp_pp = gb.node("self.SetWaterVector", 1640, 0)
     gb.set_val(wp_pp, "ParamName", "PlayerPos")
@@ -1203,18 +1510,46 @@ def _build_ev_tick(bp, graph):
     gb.set_val(wp_pv, "ParamName", "PlayerVel")
     gb.link(mk_pvel, None, wp_pv, "Value")
 
-    # Stronger, unmistakable hydrodynamic wading physics
-    def set_cmc_lerp(prop_ref, a_val, b_val, alpha_node, x_exec, y_math):
+    # Crouch (LeftControl) & Slow Walk (LeftShift) gated by NOT bMenuOpen
+    g_pctrl = gb.get_var("PlayerCtrl", 1840, -340)
+    iv_pctrl = gb.node("KismetSystemLibrary.IsValid", 2000, -340)
+    gb.link(g_pctrl, "PlayerCtrl", iv_pctrl, "Object")
+    g_mopen = gb.get_var("bMenuOpen", 2000, -400)
+    not_mopen = gb.node("KismetMathLibrary.Not_PreBool", 2160, -400)
+    gb.link(g_mopen, "bMenuOpen", not_mopen, "A")
+    can_mod = gb.math_op("KismetMathLibrary.BooleanAND", (iv_pctrl, None), (not_mopen, None), 2300, -370)
+    k_cr = gb.node("PlayerController.IsInputKeyDown", 2120, -280)
+    gb.link(g_pctrl, "PlayerCtrl", k_cr, "self")
+    gb.set_val(k_cr, "Key", "LeftControl")
+    k_sh = gb.node("PlayerController.IsInputKeyDown", 2120, -200)
+    gb.link(g_pctrl, "PlayerCtrl", k_sh, "self")
+    gb.set_val(k_sh, "Key", "LeftShift")
+    is_crouch = gb.math_op("KismetMathLibrary.BooleanAND", (can_mod, None), (k_cr, "ReturnValue"), 2460, -280)
+    is_slow = gb.math_op("KismetMathLibrary.BooleanAND", (can_mod, None), (k_sh, "ReturnValue"), 2460, -200)
+    sm_sh = gb.node("KismetMathLibrary.SelectFloat", 2620, -240)
+    gb.set_val(sm_sh, "A", "0.42")
+    gb.set_val(sm_sh, "B", "1.0")
+    gb.link(is_slow, None, sm_sh, "bPickA")
+    spd_mult = gb.node("KismetMathLibrary.SelectFloat", 2780, -260)
+    gb.set_val(spd_mult, "A", "0.55")
+    gb.link(sm_sh, None, spd_mult, "B")
+    gb.link(is_crouch, None, spd_mult, "bPickA")
+
+    # Stronger, unmistakable hydrodynamic wading physics (+ crouch / slow-walk multiplier)
+    def set_cmc_lerp(prop_ref, a_val, b_val, alpha_node, x_exec, y_math, mult_node=None):
         lp = gb.node("KismetMathLibrary.Lerp", x_exec, y_math)
         gb.set_val(lp, "A", str(a_val))
         gb.set_val(lp, "B", str(b_val))
         gb.link(alpha_node, None, lp, "Alpha")
+        val_node = lp
+        if mult_node is not None:
+            val_node = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (lp, None), (mult_node, None), x_exec + 120, y_math - 60)
         st = gb.node(f"set CharacterMovementComponent.{prop_ref}", x_exec, 0)
         gb.link(g_mc, "MoveComp", st, "self")
-        gb.link(lp, None, st, prop_ref)
+        gb.link(val_node, None, st, prop_ref)
         return st
 
-    cm_spd = set_cmc_lerp("MaxWalkSpeed", 580.0, 195.0, drag_a, 2220, -180)
+    cm_spd = set_cmc_lerp("MaxWalkSpeed", 580.0, 195.0, drag_a, 2220, -180, mult_node=spd_mult)
     cm_fric = set_cmc_lerp("GroundFriction", 8.0, 1.6, drag_a, 2500, -180)
     cm_brk = set_cmc_lerp("BrakingDecelerationWalking", 2048.0, 220.0, drag_a, 2780, -180)
     cm_acc = set_cmc_lerp("MaxAcceleration", 2048.0, 480.0, drag_a, 3060, -180)
@@ -1232,7 +1567,7 @@ def _build_ev_tick(bp, graph):
     s_wet = gb.set_var("WetFeetTimer", 3900, -180)
     gb.link(wet_sel, None, s_wet, "WetFeetTimer")
 
-    gb.flow(s_st, wp_t, wp_da, s_wake, s_svx, s_svy, wp_pp, wp_pv, cm_spd, cm_fric, cm_brk, cm_acc, cm_jmp, cm_grv, s_wet)
+    gb.flow(s_st, s_upper, wp_t, wp_da, s_wake, s_svx, s_svy, wp_pp, wp_pv, cm_spd, cm_fric, cm_brk, cm_acc, cm_jmp, cm_grv, s_wet)
 
     surf_pos = gb.node("KismetMathLibrary.MakeVector", 3220, 320)
     gb.link(brk_loc, "X", surf_pos, "X")
@@ -1250,6 +1585,7 @@ def _build_ev_tick(bp, graph):
     bge.add_node_pin(seq)  # then_4
     bge.add_node_pin(seq)  # then_5
     bge.add_node_pin(seq)  # then_6
+    bge.add_node_pin(seq)  # then_7
     gb.flow(s_wet, seq)
 
     # ---- SEQ 0: Entry / Exit / Landing splashes + plunge camera dip + buoyancy cushion ----
@@ -1662,7 +1998,13 @@ def _build_ev_tick(bp, graph):
     gb.set_val(idle_buoy, "B", "0.0")
     gb.link(w_on_gnd, None, idle_buoy, "bPickA")
 
-    bob_tgt = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (mv_bob, None), (idle_buoy, None), 6180, 2200)
+    g_bob_en = gb.get_var("bCameraBobEnabled", 6020, 2000)
+    bob_en_m = gb.node("KismetMathLibrary.SelectFloat", 6180, 2000)
+    gb.set_val(bob_en_m, "A", "1.0")
+    gb.set_val(bob_en_m, "B", "0.0")
+    gb.link(g_bob_en, "bCameraBobEnabled", bob_en_m, "bPickA")
+    bob_raw = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (mv_bob, None), (idle_buoy, None), 6180, 2200)
+    bob_tgt = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (bob_raw, None), (bob_en_m, None), 6340, 2060)
     g_cbob = gb.get_var("CurrentBobZ", 6180, 2080)
     fi_bob = gb.node("KismetMathLibrary.FInterpTo", 6360, 2140)
     gb.link(g_cbob, "CurrentBobZ", fi_bob, "Current")
@@ -1672,10 +2014,11 @@ def _build_ev_tick(bp, graph):
     s_cbob = gb.set_var("CurrentBobZ", 4800, 1940)
     gb.link(fi_bob, None, s_cbob, "CurrentBobZ")
 
+    sway_en = gb.math_op("KismetMathLibrary.Multiply_DoubleDouble", (sway_tgt, None), (bob_en_m, None), 6020, 2460)
     g_csway = gb.get_var("CurrentSwayY", 6180, 2460)
     fi_sway = gb.node("KismetMathLibrary.FInterpTo", 6360, 2460)
     gb.link(g_csway, "CurrentSwayY", fi_sway, "Current")
-    gb.link(sway_tgt, None, fi_sway, "Target")
+    gb.link(sway_en, None, fi_sway, "Target")
     gb.link(dt[0], dt[1], fi_sway, "DeltaTime")
     gb.set_val(fi_sway, "InterpSpeed", "7.0")
     s_csway = gb.set_var("CurrentSwayY", 5080, 1940)
@@ -1690,11 +2033,25 @@ def _build_ev_tick(bp, graph):
     s_dip = gb.set_var("PlungeDipZ", 5360, 1940)
     gb.link(fi_dip, None, s_dip, "PlungeDipZ")
 
+    crouch_tgt = gb.node("KismetMathLibrary.SelectFloat", 6020, 2680)
+    gb.set_val(crouch_tgt, "A", "-46.0")
+    gb.set_val(crouch_tgt, "B", "0.0")
+    gb.link(is_crouch, None, crouch_tgt, "bPickA")
+    g_crz = gb.get_var("CurrentCrouchZ", 6180, 2720)
+    fi_crz = gb.node("KismetMathLibrary.FInterpTo", 6360, 2720)
+    gb.link(g_crz, "CurrentCrouchZ", fi_crz, "Current")
+    gb.link(crouch_tgt, None, fi_crz, "Target")
+    gb.link(dt[0], dt[1], fi_crz, "DeltaTime")
+    gb.set_val(fi_crz, "InterpSpeed", "9.0")
+    s_crz = gb.set_var("CurrentCrouchZ", 5540, 1940)
+    gb.link(fi_crz, None, s_crz, "CurrentCrouchZ")
+
     g_bcamy = gb.get_var("BaseCamY", 6560, 2460)
     g_bcamz = gb.get_var("BaseCamZ", 6560, 2300)
     new_cy = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (g_bcamy, "BaseCamY"), (s_csway, "Output_Get"), 6740, 2460)
     bob_plus_dip = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (s_cbob, "Output_Get"), (s_dip, "Output_Get"), 6560, 2220)
-    new_cz = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (g_bcamz, "BaseCamZ"), (bob_plus_dip, None), 6740, 2220)
+    bob_dip_cr = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (bob_plus_dip, None), (s_crz, "Output_Get"), 6660, 2280)
+    new_cz = gb.math_op("KismetMathLibrary.Add_DoubleDouble", (g_bcamz, "BaseCamZ"), (bob_dip_cr, None), 6780, 2220)
     cam_rel = gb.node("SceneComponent.RelativeLocation", 6560, 2600)
     gb.link(g_cam, "CamComp", cam_rel, "self")
     brk_cr = gb.node("KismetMathLibrary.BreakVector", 6740, 2600)
@@ -1704,14 +2061,14 @@ def _build_ev_tick(bp, graph):
     gb.link(new_cy, None, mk_cr, "Y")
     gb.link(new_cz, None, mk_cr, "Z")
 
-    set_cam_loc = gb.node("SceneComponent.K2_SetRelativeLocation", 5660, 1940)
+    set_cam_loc = gb.node("SceneComponent.K2_SetRelativeLocation", 5820, 1940)
     gb.link(g_cam, "CamComp", set_cam_loc, "self")
     gb.link(mk_cr, None, set_cam_loc, "NewLocation")
     gb.set_val(set_cam_loc, "bSweep", "false")
     gb.set_val(set_cam_loc, "bTeleport", "true")
 
     gb.link(br_cam, "then", s_bphase, None)
-    gb.flow(s_bphase, s_cbob, s_csway, s_dip, set_cam_loc)
+    gb.flow(s_bphase, s_cbob, s_csway, s_dip, s_crz, set_cam_loc)
 
     # ---- SEQ 4: Indoor/Sky Ambience Crossfade & Per-Room Live Reverb Zone Switching ----
     sky_zm = gb.math_op("KismetMathLibrary.Subtract_DoubleDouble", (brk_loc, "Z"), 360.0, 3940, 2940)
@@ -1769,6 +2126,11 @@ def _build_ev_tick(bp, graph):
     z_px = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (brk_loc, "X"), -830.0, 4340, 3520)
     z_is_plaster = gb.math_op("KismetMathLibrary.BooleanAND", (z_not_sky, None), (z_px, None), 4880, 3480)
 
+    z_dx = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (brk_loc, "X"), -880.0, 4340, 3620)
+    z_dy = gb.math_op("KismetMathLibrary.Greater_DoubleDouble", (brk_loc, "Y"), 760.0, 4340, 3700)
+    z_d_xy = gb.math_op("KismetMathLibrary.BooleanAND", (z_dx, None), (z_dy, None), 4520, 3660)
+    z_is_dome = gb.math_op("KismetMathLibrary.BooleanAND", (z_not_sky, None), (z_d_xy, None), 4880, 3660)
+
     g_crz = gb.get_var("CurrentReverbZone", 5140, 3140)
 
     # Branch chain -> explicitly typed ActivateReverbEffect call per zone (zero wildcard Select pins!)
@@ -1794,9 +2156,29 @@ def _build_ev_tick(bp, graph):
     gb.link(br_c3, "then", s_rz3, None)
     gb.flow(s_rz3, act_3)
 
+    # Zone 4: Room 7 Cathedral Echo Dome (vol 0.95)
+    br_z_dome = gb.node("|IfThenElse", 5420, 2860)
+    gb.link(br_z_sky, "else", br_z_dome, None)
+    gb.link(z_is_dome, None, br_z_dome, "Condition")
+    neq_4 = gb.math_op("KismetMathLibrary.NotEqual_IntInt", (g_crz, "CurrentReverbZone"), 4, 5660, 2900)
+    br_c4 = gb.node("|IfThenElse", 5700, 2860)
+    gb.link(br_z_dome, "then", br_c4, None)
+    gb.link(neq_4, None, br_c4, "Condition")
+    s_rz4 = gb.set_var("CurrentReverbZone", 5960, 2860)
+    gb.set_val(s_rz4, "CurrentReverbZone", "4")
+    g_rv4 = gb.get_var("ReverbDome", 5960, 2980)
+    act_4 = gb.node("GameplayStatics.ActivateReverbEffect", 6220, 2860)
+    gb.link(g_rv4, "ReverbDome", act_4, "ReverbEffect")
+    gb.set_val(act_4, "TagName", "PoolCoreRoomAcoustic")
+    gb.set_val(act_4, "Priority", "10.0")
+    gb.set_val(act_4, "Volume", "0.95")
+    gb.set_val(act_4, "FadeTime", "1.2")
+    gb.link(br_c4, "then", s_rz4, None)
+    gb.flow(s_rz4, act_4)
+
     # Zone 2: Barrel Tunnel (vol 0.98)
     br_z_tun = gb.node("|IfThenElse", 5420, 3000)
-    gb.link(br_z_sky, "else", br_z_tun, None)
+    gb.link(br_z_dome, "else", br_z_tun, None)
     gb.link(z_is_tunnel, None, br_z_tun, "Condition")
     neq_2 = gb.math_op("KismetMathLibrary.NotEqual_IntInt", (g_crz, "CurrentReverbZone"), 2, 5660, 3120)
     br_c2 = gb.node("|IfThenElse", 5700, 3000)
@@ -1930,3 +2312,69 @@ def _build_ev_tick(bp, graph):
     gb.link(is_mov_w, None, s_wmov, "bWasMovingInWater")
     gb.link(seq, "then_6", s_ww, None)
     gb.flow(s_ww, s_wf, s_pvz, s_wmov)
+
+    # ---- SEQ 7: Fall-Out-Of-Bounds Respawn to PlayerStart_PoolCore ----
+    g_rfz = gb.get_var("FallRespawnZ", 3940, 4760)
+    fell_out = gb.math_op("KismetMathLibrary.Less_DoubleDouble", (brk_loc, "Z"), (g_rfz, "FallRespawnZ"), 4160, 4760)
+    br_respawn = gb.node("|IfThenElse", 4340, 4700)
+    gb.link(seq, "then_7", br_respawn, None)
+    gb.link(fell_out, None, br_respawn, "Condition")
+
+    stop_vel = gb.node("Character.LaunchCharacter", 4600, 4700)
+    gb.link(g_pc, "PlayerChar", stop_vel, "self")
+    gb.set_val(stop_vel, "LaunchVelocity", "(X=0.0,Y=0.0,Z=0.0)")
+    gb.set_val(stop_vel, "bXYOverride", "true")
+    gb.set_val(stop_vel, "bZOverride", "true")
+
+    g_sloc = gb.get_var("SpawnLocation", 4680, 4860)
+    tp_loc = gb.node("Actor.K2_SetActorLocation", 4880, 4700)
+    gb.link(g_pc, "PlayerChar", tp_loc, "self")
+    gb.link(g_sloc, "SpawnLocation", tp_loc, "NewLocation")
+    gb.set_val(tp_loc, "bSweep", "false")
+    gb.set_val(tp_loc, "bTeleport", "true")
+
+    s_r_ww = gb.set_var("bWasInWater", 5160, 4700)
+    gb.set_val(s_r_ww, "bWasInWater", "true")
+    s_r_wf = gb.set_var("bWasFalling", 5380, 4700)
+    gb.set_val(s_r_wf, "bWasFalling", "false")
+    s_r_pvz = gb.set_var("PrevVelZ", 5600, 4700)
+    gb.set_val(s_r_pvz, "PrevVelZ", "0.0")
+    s_r_dip = gb.set_var("PlungeDipZ", 5820, 4700)
+    gb.set_val(s_r_dip, "PlungeDipZ", "0.0")
+    s_r_wk = gb.set_var("WakeAlpha", 6040, 4700)
+    gb.set_val(s_r_wk, "WakeAlpha", "0.0")
+    s_r_wm = gb.set_var("bWasMovingInWater", 6260, 4700)
+    gb.set_val(s_r_wm, "bWasMovingInWater", "false")
+
+    get_pc0 = gb.node("GameplayStatics.GetPlayerController", 6280, 4860)
+    gb.set_val(get_pc0, "PlayerIndex", "0")
+    iv_pc0 = gb.node("KismetSystemLibrary.IsValid", 6480, 4860)
+    gb.link(get_pc0, "ReturnValue", iv_pc0, "Object")
+    br_pc0 = gb.node("|IfThenElse", 6520, 4700)
+    gb.link(iv_pc0, None, br_pc0, "Condition")
+    g_srot = gb.get_var("SpawnRotation", 6560, 4860)
+    set_rot = gb.node("Controller.SetControlRotation", 6760, 4660)
+    gb.link(get_pc0, "ReturnValue", set_rot, "self")
+    gb.link(g_srot, "SpawnRotation", set_rot, "NewRotation")
+
+    get_pcm = gb.node("GameplayStatics.GetPlayerCameraManager", 6820, 4860)
+    gb.set_val(get_pcm, "PlayerIndex", "0")
+    iv_pcm = gb.node("KismetSystemLibrary.IsValid", 7040, 4860)
+    gb.link(get_pcm, "ReturnValue", iv_pcm, "Object")
+    br_pcm = gb.node("|IfThenElse", 7060, 4700)
+    gb.link(iv_pcm, None, br_pcm, "Condition")
+    fade_in = gb.node("PlayerCameraManager.StartCameraFade", 7320, 4660)
+    gb.link(get_pcm, "ReturnValue", fade_in, "self")
+    gb.set_val(fade_in, "FromAlpha", "1.0")
+    gb.set_val(fade_in, "ToAlpha", "0.0")
+    gb.set_val(fade_in, "Duration", "0.65")
+    gb.set_val(fade_in, "Color", "(R=0.04,G=0.07,B=0.10,A=1.0)")
+    gb.set_val(fade_in, "bShouldFadeAudio", "false")
+    gb.set_val(fade_in, "bHoldWhenFinished", "false")
+
+    gb.link(br_respawn, "then", stop_vel, None)
+    gb.flow(stop_vel, tp_loc, s_r_ww, s_r_wf, s_r_pvz, s_r_dip, s_r_wk, s_r_wm, br_pc0)
+    gb.link(br_pc0, "then", set_rot, None)
+    gb.link(set_rot, None, br_pcm, None)
+    gb.link(br_pc0, "else", br_pcm, None)
+    gb.link(br_pcm, "then", fade_in, None)

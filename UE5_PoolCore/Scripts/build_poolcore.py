@@ -6,6 +6,8 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 import build_water_system
+import build_env_system
+import build_player_features
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW_TEX = os.path.join(PROJECT_ROOT, "RawAssets", "Textures")
@@ -198,7 +200,7 @@ return uv * {inv_s:.8f};
     return custom
 
 
-def _build_porcelain_material(name, tex, use_world_uv=True):
+def _build_porcelain_material(name, tex, mpc=None, use_world_uv=True):
     m = new_material(name)
     try:
         m.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_CLEAR_COAT)
@@ -237,10 +239,37 @@ def _build_porcelain_material(name, tex, use_world_uv=True):
     wet_tint.set_editor_property("const_b", 1.0)
     mat_lib.connect_material_expressions(wet_clamp, "", wet_tint, "Alpha")
 
+    # Smooth tunnel interior darkness absorption (strictly inside Room 3 barrel tunnel & dark turnaround)
+    t_dark = expr(m, unreal.MaterialExpressionCustom, -300, -640)
+    t_dark.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT1)
+    t_dark.set_editor_property("description", "TunnelDepthDarken")
+    ci_twp = unreal.CustomInput()
+    ci_twp.set_editor_property("input_name", unreal.Name("WorldPos"))
+    t_dark.set_editor_property("inputs", [ci_twp])
+    t_dark.set_editor_property("code", """float in1F = step(WorldPos.z, 390.0);
+float zA = smoothstep(1352.0, 1580.0, WorldPos.x) * step(WorldPos.y, 360.0) * step(-360.0, WorldPos.y);
+float zB = smoothstep(2125.0, 2245.0, WorldPos.x) * step(WorldPos.y, 1310.0) * step(-360.0, WorldPos.y);
+return pow(saturate(max(zA, zB)), 0.75) * in1F;""")
+    mat_lib.connect_material_expressions(wp, "", t_dark, "WorldPos")
+
+    td_bc_lerp = expr(m, unreal.MaterialExpressionLinearInterpolate, -140, -560)
+    td_bc_lerp.set_editor_property("const_a", 1.0)
+    td_bc_lerp.set_editor_property("const_b", 0.035)
+    mat_lib.connect_material_expressions(t_dark, "", td_bc_lerp, "Alpha")
+
     bc_mul = expr(m, unreal.MaterialExpressionMultiply, -10, -220)
     mat_lib.connect_material_expressions(bc, "RGB", bc_mul, "A")
     mat_lib.connect_material_expressions(wet_tint, "", bc_mul, "B")
-    mat_lib.connect_material_property(bc_mul, "", unreal.MaterialProperty.MP_BASE_COLOR)
+    bc_dark = expr(m, unreal.MaterialExpressionMultiply, 140, -220)
+    mat_lib.connect_material_expressions(bc_mul, "", bc_dark, "A")
+    mat_lib.connect_material_expressions(td_bc_lerp, "", bc_dark, "B")
+    mat_lib.connect_material_property(bc_dark, "", unreal.MaterialProperty.MP_BASE_COLOR)
+
+    td_spec = expr(m, unreal.MaterialExpressionLinearInterpolate, -140, -390)
+    td_spec.set_editor_property("const_a", 0.50)
+    td_spec.set_editor_property("const_b", 0.05)
+    mat_lib.connect_material_expressions(t_dark, "", td_spec, "Alpha")
+    mat_lib.connect_material_property(td_spec, "", unreal.MaterialProperty.MP_SPECULAR)
 
     rough_lerp = expr(m, unreal.MaterialExpressionLinearInterpolate, -160, 260)
     rough_lerp.set_editor_property("const_a", 0.06)
@@ -249,12 +278,65 @@ def _build_porcelain_material(name, tex, use_world_uv=True):
     mat_lib.connect_material_property(rough_lerp, "", unreal.MaterialProperty.MP_ROUGHNESS)
 
     mat_lib.connect_material_property(nm, "RGB", unreal.MaterialProperty.MP_NORMAL)
-    mat_lib.connect_material_property(orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+    td_ao_lerp = expr(m, unreal.MaterialExpressionLinearInterpolate, -140, 120)
+    td_ao_lerp.set_editor_property("const_a", 1.0)
+    td_ao_lerp.set_editor_property("const_b", 0.08)
+    mat_lib.connect_material_expressions(t_dark, "", td_ao_lerp, "Alpha")
+    ao_dark = expr(m, unreal.MaterialExpressionMultiply, 40, 120)
+    mat_lib.connect_material_expressions(orm, "R", ao_dark, "A")
+    mat_lib.connect_material_expressions(td_ao_lerp, "", ao_dark, "B")
+    mat_lib.connect_material_property(ao_dark, "", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+
+    # Underwater animated optical caustics (sun-lit rooms fade out naturally during overcast/rain/night)
+    if mpc is not None:
+        c_time = expr(m, unreal.MaterialExpressionTime, -520, 680)
+        c_sun = make_mpc_param(m, mpc, "OceanEmissiveScale", -520, 760)
+        c_rain = make_mpc_param(m, mpc, "RainIntensity", -520, 840)
+        c_ccov = make_mpc_param(m, mpc, "CloudCoverage", -520, 920)
+        c_tint = make_mpc_param(m, mpc, "OceanTint", -520, 1000)
+        c_node = expr(m, unreal.MaterialExpressionCustom, -180, 780)
+        c_node.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+        c_node.set_editor_property("description", "PoolCoreUnderwaterCaustics")
+        c_ins = []
+        for nm_in in ("WorldPos", "Time", "SunScale", "RainInt", "CloudCov", "OceanTint", "TunnelDark"):
+            ci_c = unreal.CustomInput()
+            ci_c.set_editor_property("input_name", unreal.Name(nm_in))
+            c_ins.append(ci_c)
+        c_node.set_editor_property("inputs", c_ins)
+        c_node.set_editor_property("code", """
+float in1F = smoothstep(42.0, 34.0, WorldPos.z) * step(-90.0, WorldPos.z);
+float inSkyXY = step(-520.0, WorldPos.x) * step(WorldPos.x, 660.0) * step(-1700.0, WorldPos.y) * step(WorldPos.y, -520.0);
+float in2F = smoothstep(554.0, 544.0, WorldPos.z) * step(468.0, WorldPos.z) * inSkyXY;
+float wetMask = saturate(max(in1F, in2F)) * (1.0 - TunnelDark);
+float weatherFade = saturate(1.0 - RainInt * 0.72 - CloudCov * 0.48);
+float dayBoost = saturate(SunScale * 1.15);
+float mask = wetMask * weatherFade * dayBoost;
+if (mask < 0.005) return float3(0.0, 0.0, 0.0);
+float2 uvA = WorldPos.xy * 0.0175 + float2(Time * 0.09, -Time * 0.06);
+float2 uvB = WorldPos.xy * 0.0245 + float2(-Time * 0.07, Time * 0.11);
+float w1 = sin(uvA.x * 6.283 + sin(uvA.y * 5.1 + Time * 0.85)) * cos(uvA.y * 6.283 + cos(uvA.x * 4.7 - Time * 0.70));
+float w2 = sin(uvB.x * 6.283 + cos(uvB.y * 5.7 - Time * 0.92)) * cos(uvB.y * 6.283 + sin(uvB.x * 4.3 + Time * 0.63));
+float net = pow(saturate(1.0 - abs(w1 * 0.55 + w2 * 0.45)), 5.0);
+float skyBoost = lerp(1.0, 2.2, in2F);
+return float3(0.18, 0.36, 0.38) * OceanTint.rgb * net * mask * 0.52 * skyBoost;""")
+        mat_lib.connect_material_expressions(wp, "", c_node, "WorldPos")
+        mat_lib.connect_material_expressions(c_time, "", c_node, "Time")
+        mat_lib.connect_material_expressions(c_sun, "", c_node, "SunScale")
+        mat_lib.connect_material_expressions(c_rain, "", c_node, "RainInt")
+        mat_lib.connect_material_expressions(c_ccov, "", c_node, "CloudCov")
+        mat_lib.connect_material_expressions(c_tint, "", c_node, "OceanTint")
+        mat_lib.connect_material_expressions(t_dark, "", c_node, "TunnelDark")
+        mat_lib.connect_material_property(c_node, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+
     try:
         cc_prop = getattr(unreal.MaterialProperty, "MP_CUSTOM_DATA0", getattr(unreal.MaterialProperty, "MP_CUSTOM_DATA_0", None))
         ccr_prop = getattr(unreal.MaterialProperty, "MP_CUSTOM_DATA1", getattr(unreal.MaterialProperty, "MP_CUSTOM_DATA_1", None))
         if cc_prop is not None:
-            mat_lib.connect_material_property(make_const(m, 0.28, -160, 460), "", cc_prop)
+            td_cc = expr(m, unreal.MaterialExpressionLinearInterpolate, -160, 460)
+            td_cc.set_editor_property("const_a", 0.28)
+            td_cc.set_editor_property("const_b", 0.02)
+            mat_lib.connect_material_expressions(t_dark, "", td_cc, "Alpha")
+            mat_lib.connect_material_property(td_cc, "", cc_prop)
         if ccr_prop is not None:
             mat_lib.connect_material_property(make_const(m, 0.16, -160, 540), "", ccr_prop)
     except Exception as e:
@@ -264,7 +346,7 @@ def _build_porcelain_material(name, tex, use_world_uv=True):
     return m
 
 
-def _build_plaster_material(name, tex, use_world_uv=True):
+def _build_plaster_material(name, tex, mpc=None, use_world_uv=True):
     m = new_material(name)
     bc = make_tex(m, tex["T_Plaster_BaseColor"], -720, -240)
     nm = make_tex(m, tex["T_Plaster_Normal"], -720, 60, unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
@@ -278,21 +360,62 @@ def _build_plaster_material(name, tex, use_world_uv=True):
     mat_lib.connect_material_property(nm, "RGB", unreal.MaterialProperty.MP_NORMAL)
     mat_lib.connect_material_property(orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
     mat_lib.connect_material_property(orm, "G", unreal.MaterialProperty.MP_ROUGHNESS)
+    if mpc is not None:
+        wp = expr(m, unreal.MaterialExpressionWorldPosition, -720, 540)
+        c_time = expr(m, unreal.MaterialExpressionTime, -720, 620)
+        c_sun = make_mpc_param(m, mpc, "OceanEmissiveScale", -720, 700)
+        c_rain = make_mpc_param(m, mpc, "RainIntensity", -720, 780)
+        c_ccov = make_mpc_param(m, mpc, "CloudCoverage", -720, 860)
+        c_tint = make_mpc_param(m, mpc, "OceanTint", -720, 940)
+        c_node = expr(m, unreal.MaterialExpressionCustom, -220, 700)
+        c_node.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+        c_node.set_editor_property("description", "PoolCoreUnderwaterCaustics")
+        c_ins = []
+        for nm_in in ("WorldPos", "Time", "SunScale", "RainInt", "CloudCov", "OceanTint"):
+            ci_c = unreal.CustomInput()
+            ci_c.set_editor_property("input_name", unreal.Name(nm_in))
+            c_ins.append(ci_c)
+        c_node.set_editor_property("inputs", c_ins)
+        c_node.set_editor_property("code", """
+float wetMask = smoothstep(42.0, 34.0, WorldPos.z) * step(-90.0, WorldPos.z);
+float weatherFade = saturate(1.0 - RainInt * 0.72 - CloudCov * 0.48);
+float mask = wetMask * weatherFade * saturate(SunScale * 1.15);
+if (mask < 0.005) return float3(0.0, 0.0, 0.0);
+float2 uvA = WorldPos.xy * 0.0175 + float2(Time * 0.09, -Time * 0.06);
+float2 uvB = WorldPos.xy * 0.0245 + float2(-Time * 0.07, Time * 0.11);
+float w1 = sin(uvA.x * 6.283 + sin(uvA.y * 5.1 + Time * 0.85)) * cos(uvA.y * 6.283 + cos(uvA.x * 4.7 - Time * 0.70));
+float w2 = sin(uvB.x * 6.283 + cos(uvB.y * 5.7 - Time * 0.92)) * cos(uvB.y * 6.283 + sin(uvB.x * 4.3 + Time * 0.63));
+float net = pow(saturate(1.0 - abs(w1 * 0.55 + w2 * 0.45)), 5.0);
+return float3(0.18, 0.34, 0.36) * OceanTint.rgb * net * mask * 0.45;""")
+        mat_lib.connect_material_expressions(wp, "", c_node, "WorldPos")
+        mat_lib.connect_material_expressions(c_time, "", c_node, "Time")
+        mat_lib.connect_material_expressions(c_sun, "", c_node, "SunScale")
+        mat_lib.connect_material_expressions(c_rain, "", c_node, "RainInt")
+        mat_lib.connect_material_expressions(c_ccov, "", c_node, "CloudCov")
+        mat_lib.connect_material_expressions(c_tint, "", c_node, "OceanTint")
+        mat_lib.connect_material_property(c_node, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     mat_lib.recompile_material(m)
     editor_lib.save_loaded_asset(m)
     return m
 
 
-def create_materials(tex):
+def make_mpc_param(m, mpc, name, x, y):
+    cp = expr(m, unreal.MaterialExpressionCollectionParameter, x, y)
+    cp.set_editor_property("collection", mpc)
+    cp.set_editor_property("parameter_name", unreal.Name(name))
+    return cp
+
+
+def create_materials(tex, mpc=None):
     mats = {}
 
     # 1. Warm Ivory-Cream Porcelain (world triplanar for boxes, mesh UV for curved/cylindrical meshes)
-    mats["porcelain_world"] = _build_porcelain_material("M_PorcelainTile_World", tex, use_world_uv=True)
-    mats["porcelain_mesh"] = _build_porcelain_material("M_PorcelainTile_Mesh", tex, use_world_uv=False)
+    mats["porcelain_world"] = _build_porcelain_material("M_PorcelainTile_World", tex, mpc=mpc, use_world_uv=True)
+    mats["porcelain_mesh"] = _build_porcelain_material("M_PorcelainTile_Mesh", tex, mpc=mpc, use_world_uv=False)
 
     # 2. Smooth Matte Warm Plaster (Room 5)
-    mats["plaster_world"] = _build_plaster_material("M_WarmPlaster", tex, use_world_uv=True)
-    mats["plaster_mesh"] = _build_plaster_material("M_WarmPlaster_Mesh", tex, use_world_uv=False)
+    mats["plaster_world"] = _build_plaster_material("M_WarmPlaster", tex, mpc=mpc, use_world_uv=True)
+    mats["plaster_mesh"] = _build_plaster_material("M_WarmPlaster_Mesh", tex, mpc=mpc, use_world_uv=False)
 
     # 3. SingleLayerWater Optical Refracting Jade-Emerald / Turquoise Pool Water
     m = new_material("M_PoolWater")
@@ -350,11 +473,12 @@ def create_materials(tex):
     p_ppos = make_vector_param("PlayerPos", (0.0, 0.0, -500.0, 0.0), -1040, 560)
     p_pvel = make_vector_param("PlayerVel", (0.0, 0.0, 0.0, 0.0), -1040, 680)
     p_ripples = [make_vector_param(f"Ripple{i}", (0.0, 0.0, -99.0, 0.0), -1040, 800 + i * 110) for i in range(10)]
+    p_rain = make_mpc_param(m, mpc, "RainIntensity", -1040, 2000)
 
     custom = expr(m, unreal.MaterialExpressionCustom, -580, 540)
     custom.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT4)
     custom.set_editor_property("description", "PoolCoreInteractiveRipplesV2")
-    in_names = ["WorldPos", "SimTime", "SubmersionAlpha", "PlayerPos", "PlayerVel"] + [f"Ripple{i}" for i in range(10)] + ["NormA", "NormB"]
+    in_names = ["WorldPos", "SimTime", "SubmersionAlpha", "PlayerPos", "PlayerVel"] + [f"Ripple{i}" for i in range(10)] + ["NormA", "NormB", "RainIntensity"]
     c_inputs = []
     for in_name in in_names:
         ci = unreal.CustomInput()
@@ -368,13 +492,46 @@ float2 grad = float2(0.0, 0.0);
 float foam = 0.0;
 float _keepSub = SubmersionAlpha * 0.0;
 
+// 5 physically separated water basins:
+// 0 = 1F Connected Hall Network (R1 + R2 + R3 + Dark Turn)
+// 1 = 1F Room 4 Skylight Pool
+// 2 = 1F Room 5 Sunken Plaster Pool
+// 3 = 2F Room 6 Open SkyPool
+// 4 = 1F Room 7 Echo Dome Rotunda
+int pxBasin = (WorldPos.z > 250.0) ? 3 :
+              ((WorldPos.x < -900.0 && WorldPos.y > 700.0) ? 4 :
+              ((WorldPos.x < -970.0) ? 2 :
+              ((WorldPos.y > 890.0 && (WorldPos.x < 2075.0 || WorldPos.y > 1350.0)) ? 1 : 0)));
+
+// Basin 0 solid walls (R1<->R2 piers, R1<->R3 piers, R3 tunnel/turn corner, R1_ArchS & R1_ArchW piers)
+float4 b0[9] = {
+    float4(-720.0, -845.0, -115.0, -685.0),
+    float4( 115.0, -845.0,  720.0, -685.0),
+    float4( 680.0, -720.0,  720.0, -105.0),
+    float4( 680.0,  105.0,  720.0,  720.0),
+    float4(1350.0,  260.0, 2220.0,  915.0),
+    float4(-720.0,  680.0, -105.0,  720.0),
+    float4( 105.0,  680.0,  720.0,  720.0),
+    float4(-720.0, -720.0, -680.0, -105.0),
+    float4(-720.0,  105.0, -680.0,  720.0)
+};
+// Basin 1 solid dry peninsula (R4_Peninsula + R4_EastLand)
+float4 b1 = float4(520.0, 1200.0, 2100.0, 1420.0);
+
+int plBasin = (PlayerPos.b > 250.0) ? 3 :
+              ((PlayerPos.x < -900.0 && PlayerPos.y > 700.0) ? 4 :
+              ((PlayerPos.x < -970.0) ? 2 :
+              ((PlayerPos.y > 890.0 && (PlayerPos.x < 2075.0 || PlayerPos.y > 1350.0)) ? 1 : 0)));
+
 // Sustained walking bow wave & Kelvin V-wake ONLY (PlayerPos.a is smoothed WakeAlpha; PlayerVel.xy is smoothed direction)
 // Removed non-physical global concentric field (mvEnv) that popped room-wide on short key taps.
-if (abs(WorldPos.z - PlayerPos.b) < 20.0 && PlayerPos.a > 0.02)
+if ((pxBasin == plBasin) && abs(WorldPos.z - PlayerPos.b) < 20.0 && PlayerPos.a > 0.02)
 {
     float wakeAlpha = smoothstep(0.12, 0.78, PlayerPos.a);
     if (wakeAlpha > 0.001)
     {
+        float2 wakeGrad = float2(0.0, 0.0);
+        float wakeFoam = 0.0;
         float2 d = p - PlayerPos.xy;
         float2 vel = PlayerVel.xy;
         float vLen = length(vel);
@@ -389,8 +546,8 @@ if (abs(WorldPos.z - PlayerPos.b) < 20.0 && PlayerPos.a > 0.02)
         float bowLat = exp(-(side * side) / 2200.0);
         float bowEnv = exp(-(bowDist * bowDist) / 780.0) * bowLat * wakeAlpha;
         float bowSlope = -sin((ahead - bowCenter) * 0.14) * bowEnv * 1.15;
-        grad += fwd * bowSlope;
-        foam += bowEnv * 0.38;
+        wakeGrad += fwd * bowSlope;
+        wakeFoam += bowEnv * 0.38;
 
         // Kelvin V-wake trailing behind player (reach grows smoothly with wakeAlpha so it never pops across meters)
         float maxTrail = 60.0 + 260.0 * wakeAlpha;
@@ -402,21 +559,66 @@ if (abs(WorldPos.z - PlayerPos.b) < 20.0 && PlayerPos.a > 0.02)
             float edge = abs(side - wakeHalfW);
             float wakeBand = exp(-(edge * edge) / 520.0) * exp(-trailDist * 0.0078) * trailEndFade * wakeAlpha;
             float wakeDir = (dot(d, right) >= 0.0) ? 1.0 : -1.0;
-            grad += right * (wakeDir * cos(edge * 0.22) * wakeBand * 1.05);
-            foam += wakeBand * 0.36;
+            wakeGrad += right * (wakeDir * cos(edge * 0.22) * wakeBand * 1.05);
+            wakeFoam += wakeBand * 0.36;
+        }
+
+        if (length(wakeGrad) + wakeFoam > 0.001)
+        {
+            float wOcc = 0.0;
+            float wSegLen = length(d);
+            if (wSegLen > 1.0)
+            {
+                float2 wSafeD = float2((abs(d.x) > 1e-4) ? d.x : 1e-4, (abs(d.y) > 1e-4) ? d.y : 1e-4);
+                float2 wInvD = 1.0 / wSafeD;
+                if (pxBasin == 1)
+                {
+                    float2 t0 = (b1.xy - PlayerPos.xy) * wInvD;
+                    float2 t1 = (b1.zw - PlayerPos.xy) * wInvD;
+                    float2 tMin = min(t0, t1);
+                    float2 tMax = max(t0, t1);
+                    float tEnter = max(max(tMin.x, tMin.y), 0.0);
+                    float tExit = min(min(tMax.x, tMax.y), 1.0);
+                    float hitLen = max(0.0, tExit - tEnter) * wSegLen;
+                    wOcc = max(wOcc, smoothstep(0.0, 36.0, hitLen));
+                }
+                else if (pxBasin == 0)
+                {
+                    [unroll]
+                    for (int bi = 0; bi < 9; bi++)
+                    {
+                        float4 ob = b0[bi];
+                        float2 t0 = (ob.xy - PlayerPos.xy) * wInvD;
+                        float2 t1 = (ob.zw - PlayerPos.xy) * wInvD;
+                        float2 tMin = min(t0, t1);
+                        float2 tMax = max(t0, t1);
+                        float tEnter = max(max(tMin.x, tMin.y), 0.0);
+                        float tExit = min(min(tMax.x, tMax.y), 1.0);
+                        float hitLen = max(0.0, tExit - tEnter) * wSegLen;
+                        wOcc = max(wOcc, smoothstep(0.0, 36.0, hitLen));
+                    }
+                }
+            }
+            grad += wakeGrad * (1.0 - wOcc);
+            foam += wakeFoam * (1.0 - wOcc);
         }
     }
 }
 
 // True time-propagating expanding rings (10 slots: tap push-offs, footsteps, braking settles, entry/exit/landings)
-// Starts cleanly at ankle radius (14 cm) and radiates outward across the room even after stopping!
+// Starts cleanly at ankle radius (14 cm) and radiates outward across the basin, blocked by dry walkways & walls!
 float4 ripples[10] = { Ripple0, Ripple1, Ripple2, Ripple3, Ripple4, Ripple5, Ripple6, Ripple7, Ripple8, Ripple9 };
 [unroll]
 for (int i = 0; i < 10; i++)
 {
     float4 rp = ripples[i];
+    float rpAmp = abs(rp.a);
+    int rpBasin = (rp.a < 0.0) ? 3 :
+                  ((rp.x < -900.0 && rp.y > 700.0) ? 4 :
+                  ((rp.x < -970.0) ? 2 :
+                  ((rp.y > 890.0 && (rp.x < 2075.0 || rp.y > 1350.0)) ? 1 : 0)));
     float age = SimTime - rp.b;
-    if (rp.a > 0.01 && age > 0.001 && age < 4.6)
+    if (rpAmp > 0.01 && (pxBasin == rpBasin) && age > 0.001 && age < 4.6)
     {
         float2 d = p - rp.xy;
         float dist = max(length(d), 0.001);
@@ -427,19 +629,60 @@ for (int i = 0; i < 10; i++)
         float fadeOut = smoothstep(4.6, 3.4, age);
         float centerMask = smoothstep(0.0, 14.0, dist);
         float width = 900.0 + age * 460.0;
-        float env = exp(-(delta * delta) / width) * exp(-age * 0.90) * fadeIn * fadeOut * centerMask * rp.a;
-        float waveD = cos(delta * 0.22) * env * 1.55;
-        grad += dir * waveD;
-        float crest = saturate(sin(delta * 0.22) * 0.5 + 0.5);
-        foam += crest * env * 0.42;
+        float env = exp(-(delta * delta) / width) * exp(-age * 0.90) * fadeIn * fadeOut * centerMask * rpAmp;
+        if (env > 0.002)
+        {
+            float rOcc = 0.0;
+            if (dist > 1.0)
+            {
+                float2 rSafeD = float2((abs(d.x) > 1e-4) ? d.x : 1e-4, (abs(d.y) > 1e-4) ? d.y : 1e-4);
+                float2 rInvD = 1.0 / rSafeD;
+                if (pxBasin == 1)
+                {
+                    float2 t0 = (b1.xy - rp.xy) * rInvD;
+                    float2 t1 = (b1.zw - rp.xy) * rInvD;
+                    float2 tMin = min(t0, t1);
+                    float2 tMax = max(t0, t1);
+                    float tEnter = max(max(tMin.x, tMin.y), 0.0);
+                    float tExit = min(min(tMax.x, tMax.y), 1.0);
+                    float hitLen = max(0.0, tExit - tEnter) * dist;
+                    rOcc = max(rOcc, smoothstep(0.0, 36.0, hitLen));
+                }
+                else if (pxBasin == 0)
+                {
+                    [unroll]
+                    for (int bj = 0; bj < 9; bj++)
+                    {
+                        float4 ob = b0[bj];
+                        float2 t0 = (ob.xy - rp.xy) * rInvD;
+                        float2 t1 = (ob.zw - rp.xy) * rInvD;
+                        float2 tMin = min(t0, t1);
+                        float2 tMax = max(t0, t1);
+                        float tEnter = max(max(tMin.x, tMin.y), 0.0);
+                        float tExit = min(min(tMax.x, tMax.y), 1.0);
+                        float hitLen = max(0.0, tExit - tEnter) * dist;
+                        rOcc = max(rOcc, smoothstep(0.0, 36.0, hitLen));
+                    }
+                }
+            }
+            env *= (1.0 - rOcc);
+            float waveD = cos(delta * 0.22) * env * 1.55;
+            grad += dir * waveD;
+            float crest = saturate(sin(delta * 0.22) * 0.5 + 0.5);
+            foam += crest * env * 0.42;
+        }
     }
 }
+
+// All 7 indoor pools (including Room 6 under R6_Roof and Room 2 under R2_Ceiling) are roof-covered;
+// keep indoor water surfaces strictly dry from overhead rain while rain falls outside openings.
+float _keepRain = RainIntensity * 0.0;
 
 // Organic micro-ripple breakup strictly gated by active disturbance (exact 0 when still!)
 float disturb = smoothstep(0.015, 0.28, length(grad) + foam);
 grad += (NormA.xy + NormB.xy) * (0.20 * disturb);
 
-return float4(grad.x + _keepSub, grad.y, 0.0, saturate(foam));
+return float4(grad.x + _keepSub + _keepRain, grad.y, 0.0, saturate(foam));
 """
     custom.set_editor_property("code", hlsl)
     mat_lib.connect_material_expressions(wp_w, "", custom, "WorldPos")
@@ -451,6 +694,7 @@ return float4(grad.x + _keepSub, grad.y, 0.0, saturate(foam));
         mat_lib.connect_material_expressions(rp, "RGBA", custom, f"Ripple{i}")
     mat_lib.connect_material_expressions(na, "RGB", custom, "NormA")
     mat_lib.connect_material_expressions(nb, "RGB", custom, "NormB")
+    mat_lib.connect_material_expressions(p_rain, "", custom, "RainIntensity")
 
     rip_grad = expr(m, unreal.MaterialExpressionComponentMask, -340, 440)
     rip_grad.set_editor_property("r", True)
@@ -478,7 +722,7 @@ return float4(grad.x + _keepSub, grad.y, 0.0, saturate(foam));
     mat_lib.connect_material_expressions(pix_d, "", depth_sub, "B")
 
     haze_custom = expr(m, unreal.MaterialExpressionCustom, -540, 1010)
-    haze_custom.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT2)
+    haze_custom.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
     haze_custom.set_editor_property("description", "PoolWaterDepthHaze")
     ci_wd = unreal.CustomInput()
     ci_wd.set_editor_property("input_name", unreal.Name("WaterDepth"))
@@ -487,12 +731,15 @@ return float4(grad.x + _keepSub, grad.y, 0.0, saturate(foam));
     haze_custom.set_editor_property("inputs", [ci_wd, ci_hwp])
     haze_custom.set_editor_property("code", """float d = max(0.0, WaterDepth);
 float haze = saturate(1.0 - exp(-d * 0.045));
-// Keep Room 3 deep dark horror tunnel genuinely dark (X > 850, Y < 950)
-float inR3Tunnel = smoothstep(800.0, 1450.0, WorldPos.x) * (1.0 - smoothstep(650.0, 1050.0, WorldPos.y));
-// Compensate for higher rooftop EV100 auto-exposure in Room 6 (Z=514)
+float in1F = step(WorldPos.z, 250.0);
+float inBarrel = smoothstep(1260.0, 1520.0, WorldPos.x) * step(WorldPos.y, 380.0);
+float inTurn = smoothstep(2115.0, 2235.0, WorldPos.x) * step(WorldPos.y, 1320.0);
+float inR3Deep = saturate(max(inBarrel, inTurn)) * in1F;
+float inR3Hall = smoothstep(820.0, 1340.0, WorldPos.x) * step(WorldPos.y, 380.0) * in1F;
+// Compensate for higher rooftop EV100 auto-exposure in Room 6 (Z=554)
 float skyPoolBoost = lerp(1.0, 6.5, smoothstep(420.0, 490.0, WorldPos.z));
-float roomLightMask = lerp(1.0, 0.12, inR3Tunnel) * skyPoolBoost;
-return float2(haze, haze * roomLightMask);""")
+float roomLightMask = lerp(1.0, 0.25, inR3Hall) * lerp(1.0, 0.0, inR3Deep) * skyPoolBoost;
+return float3(haze, haze * roomLightMask, 1.0 - inR3Deep);""")
     mat_lib.connect_material_expressions(depth_sub, "", haze_custom, "WaterDepth")
     mat_lib.connect_material_expressions(wp_w, "", haze_custom, "WorldPos")
 
@@ -510,10 +757,24 @@ return float2(haze, haze * roomLightMask);""")
     haze_em_g.set_editor_property("a", False)
     mat_lib.connect_material_expressions(haze_custom, "", haze_em_g, "")
 
+    haze_vis_b = expr(m, unreal.MaterialExpressionComponentMask, -360, 1160)
+    haze_vis_b.set_editor_property("r", False)
+    haze_vis_b.set_editor_property("g", False)
+    haze_vis_b.set_editor_property("b", True)
+    haze_vis_b.set_editor_property("a", False)
+    mat_lib.connect_material_expressions(haze_custom, "", haze_vis_b, "")
+
     base_col_expr = expr(m, unreal.MaterialExpressionLinearInterpolate, -220, -340)
     mat_lib.connect_material_expressions(make_vec3(m, 0.20, 0.56, 0.56, -400, -400), "", base_col_expr, "A")
     mat_lib.connect_material_expressions(make_vec3(m, 0.86, 0.96, 0.97, -400, -280), "", base_col_expr, "B")
     mat_lib.connect_material_expressions(foam_mask, "", base_col_expr, "Alpha")
+    bc_vis_scale = expr(m, unreal.MaterialExpressionLinearInterpolate, -120, -440)
+    bc_vis_scale.set_editor_property("const_a", 0.10)
+    bc_vis_scale.set_editor_property("const_b", 1.0)
+    mat_lib.connect_material_expressions(haze_vis_b, "", bc_vis_scale, "Alpha")
+    base_col_dark = expr(m, unreal.MaterialExpressionMultiply, -20, -340)
+    mat_lib.connect_material_expressions(base_col_expr, "", base_col_dark, "A")
+    mat_lib.connect_material_expressions(bc_vis_scale, "", base_col_dark, "B")
     rough_expr = expr(m, unreal.MaterialExpressionLinearInterpolate, -40, -180)
     rough_expr.set_editor_property("const_a", 0.018)
     rough_expr.set_editor_property("const_b", 0.22)
@@ -525,9 +786,12 @@ return float2(haze, haze * roomLightMask);""")
     foam_em = expr(m, unreal.MaterialExpressionMultiply, -180, 620)
     mat_lib.connect_material_expressions(make_vec3(m, 0.09, 0.17, 0.19, -360, 680), "", foam_em, "A")
     mat_lib.connect_material_expressions(foam_mask, "", foam_em, "B")
+    foam_em_dark = expr(m, unreal.MaterialExpressionMultiply, -90, 620)
+    mat_lib.connect_material_expressions(foam_em, "", foam_em_dark, "A")
+    mat_lib.connect_material_expressions(haze_vis_b, "", foam_em_dark, "B")
     total_em = expr(m, unreal.MaterialExpressionAdd, -20, 700)
     mat_lib.connect_material_expressions(depth_em, "", total_em, "A")
-    mat_lib.connect_material_expressions(foam_em, "", total_em, "B")
+    mat_lib.connect_material_expressions(foam_em_dark, "", total_em, "B")
 
     depth_op = expr(m, unreal.MaterialExpressionMultiply, -240, 220)
     depth_op.set_editor_property("const_b", 0.80)
@@ -539,13 +803,18 @@ return float2(haze, haze * roomLightMask);""")
     mat_lib.connect_material_expressions(depth_op, "", final_op, "A")
     mat_lib.connect_material_expressions(foam_op_raw, "", final_op, "B")
 
+    water_spec = expr(m, unreal.MaterialExpressionLinearInterpolate, -240, -140)
+    water_spec.set_editor_property("const_a", 0.18)
+    water_spec.set_editor_property("const_b", 0.52)
+    mat_lib.connect_material_expressions(haze_vis_b, "", water_spec, "Alpha")
+
     n_norm = expr(m, unreal.MaterialExpressionNormalize, 100, 20)
     mat_lib.connect_material_expressions(n_rip_add, "", n_norm, "")
 
-    mat_lib.connect_material_property(base_col_expr, "", unreal.MaterialProperty.MP_BASE_COLOR)
+    mat_lib.connect_material_property(base_col_dark, "", unreal.MaterialProperty.MP_BASE_COLOR)
     mat_lib.connect_material_property(rough_expr, "", unreal.MaterialProperty.MP_ROUGHNESS)
     mat_lib.connect_material_property(total_em, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-    mat_lib.connect_material_property(make_const(m, 0.52, -240, -140), "", unreal.MaterialProperty.MP_SPECULAR)
+    mat_lib.connect_material_property(water_spec, "", unreal.MaterialProperty.MP_SPECULAR)
     mat_lib.connect_material_property(n_norm, "", unreal.MaterialProperty.MP_NORMAL)
     mat_lib.connect_material_property(final_op, "", unreal.MaterialProperty.MP_OPACITY)
 
@@ -735,8 +1004,36 @@ return lerp(float3(0.10, 0.28, 0.40), float3(0.52, 0.70, 0.85), f);
     o_mask.set_editor_property("code", "return (CamPos.z < 460.0 && CamPos.x > -780.0 && CamPos.y < 680.0) ? 1.0 : 0.0;")
     mat_lib.connect_material_expressions(cam_o, "", o_mask, "CamPos")
 
-    mat_lib.connect_material_property(o_col, "", unreal.MaterialProperty.MP_BASE_COLOR)
-    mat_lib.connect_material_property(o_em, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    o_otint = make_mpc_param(m, mpc, "OceanTint", -420, -340)
+    o_otint_rgb = expr(m, unreal.MaterialExpressionComponentMask, -260, -340)
+    o_otint_rgb.set_editor_property("r", True)
+    o_otint_rgb.set_editor_property("g", True)
+    o_otint_rgb.set_editor_property("b", True)
+    o_otint_rgb.set_editor_property("a", False)
+    mat_lib.connect_material_expressions(o_otint, "", o_otint_rgb, "")
+    o_col_m = expr(m, unreal.MaterialExpressionMultiply, -40, -260)
+    mat_lib.connect_material_expressions(o_col, "", o_col_m, "A")
+    mat_lib.connect_material_expressions(o_otint_rgb, "", o_col_m, "B")
+
+    o_oes = make_mpc_param(m, mpc, "OceanEmissiveScale", -420, 220)
+    o_olf = make_mpc_param(m, mpc, "LightningFlash", -420, 320)
+    o_em_mod = expr(m, unreal.MaterialExpressionCustom, -40, 280)
+    o_em_mod.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+    o_em_mod.set_editor_property("description", "OceanEnvMod")
+    o_em_ins = []
+    for nm_in in ("Em", "Tint", "Scale", "Flash"):
+        ci_x = unreal.CustomInput()
+        ci_x.set_editor_property("input_name", unreal.Name(nm_in))
+        o_em_ins.append(ci_x)
+    o_em_mod.set_editor_property("inputs", o_em_ins)
+    o_em_mod.set_editor_property("code", "return Em * Tint * (Scale + Flash * 0.85);")
+    mat_lib.connect_material_expressions(o_em, "", o_em_mod, "Em")
+    mat_lib.connect_material_expressions(o_otint_rgb, "", o_em_mod, "Tint")
+    mat_lib.connect_material_expressions(o_oes, "", o_em_mod, "Scale")
+    mat_lib.connect_material_expressions(o_olf, "", o_em_mod, "Flash")
+
+    mat_lib.connect_material_property(o_col_m, "", unreal.MaterialProperty.MP_BASE_COLOR)
+    mat_lib.connect_material_property(o_em_mod, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     mat_lib.connect_material_property(make_const(m, 0.14, 30, -140), "", unreal.MaterialProperty.MP_ROUGHNESS)
     mat_lib.connect_material_property(o_nm, "", unreal.MaterialProperty.MP_NORMAL)
     mat_lib.connect_material_property(o_mask, "", unreal.MaterialProperty.MP_OPACITY_MASK)
@@ -764,8 +1061,38 @@ return lerp(float3(0.10, 0.28, 0.40), float3(0.52, 0.70, 0.85), f);
     m.set_editor_property("blend_mode", unreal.BlendMode.BLEND_ADDITIVE)
     m.set_editor_property("material_domain", unreal.MaterialDomain.MD_VOLUME)
     m.set_editor_property("used_with_volumetric_cloud", True)
-    mat_lib.connect_material_property(make_vec3(m, 1.0, 1.0, 1.0, -240, -160), "", unreal.MaterialProperty.MP_BASE_COLOR)
-    mat_lib.connect_material_property(make_vec3(m, 0.0, 0.0, 0.0, -240, -40), "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    vc_ctint = make_mpc_param(m, mpc, "CloudTint", -820, -420)
+    vc_cflash = make_mpc_param(m, mpc, "LightningFlash", -820, -320)
+    vc_ccov = make_mpc_param(m, mpc, "CloudCoverage", -820, 420)
+    vc_cdens = make_mpc_param(m, mpc, "CloudDensityScale", -820, 520)
+
+    vc_bc = expr(m, unreal.MaterialExpressionCustom, -240, -320)
+    vc_bc.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+    vc_bc.set_editor_property("description", "CloudTintMod")
+    vc_bc_ins = []
+    for nm_in in ("Tint", "Flash"):
+        ci_x = unreal.CustomInput()
+        ci_x.set_editor_property("input_name", unreal.Name(nm_in))
+        vc_bc_ins.append(ci_x)
+    vc_bc.set_editor_property("inputs", vc_bc_ins)
+    vc_bc.set_editor_property("code", "return saturate(Tint.rgb + Flash * float3(0.45, 0.55, 0.70));")
+    mat_lib.connect_material_expressions(vc_ctint, "", vc_bc, "Tint")
+    mat_lib.connect_material_expressions(vc_cflash, "", vc_bc, "Flash")
+
+    vc_em = expr(m, unreal.MaterialExpressionCustom, -240, -140)
+    vc_em.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+    vc_em.set_editor_property("description", "CloudLightningEmissive")
+    vc_em_ins = []
+    for nm_in in ("Flash",):
+        ci_x = unreal.CustomInput()
+        ci_x.set_editor_property("input_name", unreal.Name(nm_in))
+        vc_em_ins.append(ci_x)
+    vc_em.set_editor_property("inputs", vc_em_ins)
+    vc_em.set_editor_property("code", "return Flash * float3(0.28, 0.36, 0.55);")
+    mat_lib.connect_material_expressions(vc_cflash, "", vc_em, "Flash")
+
+    mat_lib.connect_material_property(vc_bc, "", unreal.MaterialProperty.MP_BASE_COLOR)
+    mat_lib.connect_material_property(vc_em, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
 
     vol_shape = editor_lib.load_asset("/Engine/EngineSky/VolumetricClouds/VT_PerlinWorley_Balanced")
     if vol_shape is None:
@@ -831,7 +1158,7 @@ return lerp(float3(0.10, 0.28, 0.40), float3(0.52, 0.70, 0.85), f);
     vc_custom.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT1)
     vc_custom.set_editor_property("description", "PoolCoreCumulus3D")
     c_vc_inputs = []
-    for in_name in ("WorldPos", "Macro", "Med", "Ero"):
+    for in_name in ("WorldPos", "Macro", "Med", "Ero", "CloudCoverage", "CloudDensityScale"):
         ci = unreal.CustomInput()
         ci.set_editor_property("input_name", unreal.Name(in_name))
         c_vc_inputs.append(ci)
@@ -855,7 +1182,7 @@ float a1 = sin(pw.x * 1.45 + pw.y * 0.85 + Macro.b * 1.8) * 0.5 + 0.5;
 float a2 = sin(-pw.x * 0.72 + pw.y * 1.55 + Macro.r * 2.1) * 0.5 + 0.5;
 float a3 = sin((pw.x * 0.95 - pw.y * 1.15) * 2.2 + Med.b * 1.5) * 0.5 + 0.5;
 float pw3D = saturate(Macro.r * 0.52 + Macro.g * 0.28 + Med.r * 0.20);
-float bankField = saturate((a1 * 0.45 + a2 * 0.45 + a3 * 0.25) * (0.45 + 0.85 * pw3D) - 0.14);
+float bankField = saturate((a1 * 0.45 + a2 * 0.45 + a3 * 0.25) * (0.45 + 0.85 * pw3D) - 0.14 + CloudCoverage * 0.85);
 
 // Rolling undulating cloud-sea carpet below the terrace (Z=-580m..-50m, billowing sunlit pillows)
 float seaCrest = 0.28 + 0.24 * smoothstep(0.18, 0.85, bankField) + (Med.r - 0.5) * 0.14;
@@ -863,7 +1190,7 @@ float seaEnv = smoothstep(0.04, 0.16, h) * smoothstep(seaCrest + 0.07, seaCrest 
 
 // Distance-staged cumulus towers: gentle low billows nearby, majestic layered heads from 1.5km..18km
 float distScale = smoothstep(0.85, 2.6, rKm);
-float towerCov = smoothstep(0.38, 0.82, bankField) * distScale;
+float towerCov = smoothstep(0.38 - CloudCoverage * 0.55, 0.82 - CloudCoverage * 0.35, bankField) * distScale;
 float summitH = 0.46 + towerCov * (0.36 + 0.14 * a3);
 
 // Tapered rounded dome silhouette (multi-lobed cauliflower crowns, zero boxy vertical cliff walls)
@@ -882,12 +1209,14 @@ float cloudSea = smoothstep(0.10, 0.46, seaEnv - (1.0 - worleyPuffs) * 0.24);
 
 float topFade = smoothstep(1.0, 0.93, h);
 float density = max(cloudSea * 0.78, cloudTower) * topFade;
-return density * 0.022;
+return density * 0.022 * CloudDensityScale;
 """)
     mat_lib.connect_material_expressions(wp_vc, "", vc_custom, "WorldPos")
     mat_lib.connect_material_expressions(vc_t1, "RGB", vc_custom, "Macro")
     mat_lib.connect_material_expressions(vc_t2, "RGB", vc_custom, "Med")
     mat_lib.connect_material_expressions(vc_t3, "RGB", vc_custom, "Ero")
+    mat_lib.connect_material_expressions(vc_ccov, "", vc_custom, "CloudCoverage")
+    mat_lib.connect_material_expressions(vc_cdens, "", vc_custom, "CloudDensityScale")
     # In UE 5.9 MD_Volume (VolumetricCloud.usf), Extinction is MP_SUBSURFACE_COLOR (NOT MP_OPACITY)!
     mat_lib.connect_material_property(vc_custom, "", unreal.MaterialProperty.MP_SUBSURFACE_COLOR)
 
@@ -935,6 +1264,106 @@ return density * 0.022;
     )
     mats["vol_cloud"] = m
 
+    # 9. Translucent Unlit Parallax Falling Rain Curtain Material
+    m = new_material("M_RainStreak")
+    m.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+    m.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    m.set_editor_property("two_sided", True)
+    r_uv = expr(m, unreal.MaterialExpressionTextureCoordinate, -920, -120)
+    r_wp = expr(m, unreal.MaterialExpressionWorldPosition, -920, 20)
+    r_t = expr(m, unreal.MaterialExpressionTime, -920, 140)
+    r_int = make_mpc_param(m, mpc, "RainIntensity", -920, 260)
+    r_oes = make_mpc_param(m, mpc, "OceanEmissiveScale", -920, 360)
+    r_fl = make_mpc_param(m, mpc, "LightningFlash", -920, 460)
+    r_cust = expr(m, unreal.MaterialExpressionCustom, -520, 120)
+    r_cust.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT4)
+    r_cust.set_editor_property("description", "PoolCoreRainStreaks")
+    r_ins = []
+    for nm_in in ("UV", "WorldPos", "Time", "RainIntensity", "SkyScale", "Flash"):
+        ci_x = unreal.CustomInput()
+        ci_x.set_editor_property("input_name", unreal.Name(nm_in))
+        r_ins.append(ci_x)
+    r_cust.set_editor_property("inputs", r_ins)
+    r_cust.set_editor_property("code", """
+if (RainIntensity < 0.01) return float4(0.0, 0.0, 0.0, 0.0);
+float edgeFade = smoothstep(0.0, 0.08, UV.x) * smoothstep(1.0, 0.92, UV.x)
+               * smoothstep(0.0, 0.12, UV.y) * smoothstep(1.0, 0.88, UV.y);
+float streaks = 0.0;
+[unroll]
+for (int i = 0; i < 3; i++)
+{
+    float fi = (float)i;
+    float cols = 38.0 + fi * 24.0;
+    float spd = 2.6 + fi * 1.15;
+    float slant = 0.085 + fi * 0.025;
+    float2 q = float2((WorldPos.x + WorldPos.y) * 0.0042 + WorldPos.z * slant * 0.0042, WorldPos.z * 0.0022 + Time * spd);
+    float col = floor(q.x * cols + fi * 13.7);
+    float fx = frac(q.x * cols + fi * 13.7);
+    float rnd = frac(sin(col * 127.1 + fi * 71.3) * 43758.5453);
+    float rnd2 = frac(sin(col * 311.7 + fi * 41.9) * 28471.3127);
+    float fy = frac(q.y * (1.2 + rnd2 * 0.9) + rnd);
+    float xLine = smoothstep(0.18, 0.0, abs(fx - 0.5));
+    float ySeg = smoothstep(0.0, 0.10, fy) * smoothstep(0.46, 0.14, fy);
+    float active = step(0.42 - RainIntensity * 0.25, rnd);
+    streaks += xLine * ySeg * active * (0.55 - fi * 0.12);
+}
+float alpha = saturate(streaks * edgeFade * RainIntensity * 0.52);
+float lum = lerp(0.28, 0.95, saturate(SkyScale)) + Flash * 1.45;
+float3 colRGB = float3(0.76, 0.86, 0.95) * lum;
+return float4(colRGB, alpha);
+""")
+    mat_lib.connect_material_expressions(r_uv, "", r_cust, "UV")
+    mat_lib.connect_material_expressions(r_wp, "", r_cust, "WorldPos")
+    mat_lib.connect_material_expressions(r_t, "", r_cust, "Time")
+    mat_lib.connect_material_expressions(r_int, "", r_cust, "RainIntensity")
+    mat_lib.connect_material_expressions(r_oes, "", r_cust, "SkyScale")
+    mat_lib.connect_material_expressions(r_fl, "", r_cust, "Flash")
+    r_rgb = expr(m, unreal.MaterialExpressionComponentMask, -240, 60)
+    r_rgb.set_editor_property("r", True)
+    r_rgb.set_editor_property("g", True)
+    r_rgb.set_editor_property("b", True)
+    r_rgb.set_editor_property("a", False)
+    mat_lib.connect_material_expressions(r_cust, "", r_rgb, "")
+    r_a = expr(m, unreal.MaterialExpressionComponentMask, -240, 180)
+    r_a.set_editor_property("r", False)
+    r_a.set_editor_property("g", False)
+    r_a.set_editor_property("b", False)
+    r_a.set_editor_property("a", True)
+    mat_lib.connect_material_expressions(r_cust, "", r_a, "")
+    mat_lib.connect_material_property(r_rgb, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    mat_lib.connect_material_property(r_a, "", unreal.MaterialProperty.MP_OPACITY)
+    mat_lib.recompile_material(m)
+    editor_lib.save_loaded_asset(m)
+    mats["rain_streak"] = m
+
+    # 10. Minimalist Architectural Prop & Buoy Materials
+    def make_pbr_mat(mname, rgb, metallic, rough):
+        mm = new_material(mname)
+        mat_lib.connect_material_property(make_vec3(mm, rgb[0], rgb[1], rgb[2], -240, -120), "", unreal.MaterialProperty.MP_BASE_COLOR)
+        mat_lib.connect_material_property(make_const(mm, metallic, -240, 20), "", unreal.MaterialProperty.MP_METALLIC)
+        mat_lib.connect_material_property(make_const(mm, rough, -240, 140), "", unreal.MaterialProperty.MP_ROUGHNESS)
+        mat_lib.recompile_material(mm)
+        editor_lib.save_loaded_asset(mm)
+        return mm
+
+    mats["chrome"] = make_pbr_mat("M_Chrome", (0.86, 0.90, 0.92), 0.95, 0.14)
+    mats["plastic_chair"] = make_pbr_mat("M_PlasticChair", (0.88, 0.87, 0.84), 0.0, 0.38)
+    mats["aluminum"] = make_pbr_mat("M_Aluminum", (0.72, 0.75, 0.78), 0.88, 0.32)
+    mats["ball_ivory"] = make_pbr_mat("M_PoolBall_Ivory", (0.90, 0.88, 0.82), 0.0, 0.16)
+    mats["ball_aqua"] = make_pbr_mat("M_PoolBall_Aqua", (0.42, 0.76, 0.78), 0.0, 0.18)
+    mats["ball_coral"] = make_pbr_mat("M_PoolBall_Coral", (0.86, 0.58, 0.52), 0.0, 0.20)
+
+    mg = new_material("M_DrainGrate")
+    gbc = make_tex(mg, tex["T_DrainGrate_BaseColor"], -520, -120)
+    gnm = make_tex(mg, tex["T_DrainGrate_Normal"], -520, 160, unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
+    mat_lib.connect_material_property(gbc, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
+    mat_lib.connect_material_property(gnm, "RGB", unreal.MaterialProperty.MP_NORMAL)
+    mat_lib.connect_material_property(make_const(mg, 0.75, -240, 20), "", unreal.MaterialProperty.MP_METALLIC)
+    mat_lib.connect_material_property(make_const(mg, 0.28, -240, 140), "", unreal.MaterialProperty.MP_ROUGHNESS)
+    mat_lib.recompile_material(mg)
+    editor_lib.save_loaded_asset(mg)
+    mats["drain_grate"] = mg
+
     return mats
 
 
@@ -963,6 +1392,9 @@ def box(mesh_box, cx, cy, cz, sx, sy, sz, mat, label=None):
     return spawn_mesh(mesh_box, (cx, cy, cz), (0, 0, 0), (sx / 100.0, sy / 100.0, sz / 100.0), mat, label)
 
 
+_LEVEL_RECT_LIGHTS = []
+
+
 def add_rect_light(loc, rot, w, h, intensity, temp=5800.0, atten=2200.0, cast_shadows=True, vol=0.8):
     actor = actor_sub.spawn_actor_from_class(unreal.RectLight, unreal.Vector(*loc), unreal.Rotator(*rot))
     lc = actor.rect_light_component
@@ -975,6 +1407,7 @@ def add_rect_light(loc, rot, w, h, intensity, temp=5800.0, atten=2200.0, cast_sh
     lc.set_editor_property("temperature", float(temp))
     lc.set_editor_property("cast_shadows", bool(cast_shadows))
     lc.set_editor_property("volumetric_scattering_intensity", float(vol))
+    _LEVEL_RECT_LIGHTS.append((actor, float(intensity)))
     return actor
 
 
@@ -985,7 +1418,8 @@ def disable_collision(actor):
     actor.static_mesh_component.set_cast_shadow(False)
 
 
-def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
+def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None, bp_drip=None, bp_env_ctrl=None, bp_feat_ctrl=None, env_mpc=None):
+    _LEVEL_RECT_LIGHTS.clear()
     ensure_dir("/Game/PoolCore/Maps")
     unreal.EditorLoadingAndSavingUtils.new_blank_map(False)
 
@@ -998,6 +1432,10 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     m_barrel = meshes["SM_BarrelTunnel"]
     m_slanted = meshes["SM_SlantedSkylightWall"]
     m_plaster_win = meshes["SM_PlasterArchWindowWall"]
+    m_echo_ceil = meshes["SM_EchoDomeCeiling"]
+    m_ladder = meshes["SM_PoolLadder"]
+    m_chair = meshes["SM_PoolChair"]
+    m_wheel = meshes["SM_SluiceWheel"]
     plane_mesh = editor_lib.load_asset("/Engine/BasicShapes/Plane")
 
     tile_w = mats["porcelain_world"]
@@ -1094,7 +1532,7 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     s.override_auto_exposure_method = True
     s.auto_exposure_method = unreal.AutoExposureMethod.AEM_HISTOGRAM
     s.override_auto_exposure_min_brightness = True
-    s.auto_exposure_min_brightness = 1.0
+    s.auto_exposure_min_brightness = 0.25
     s.override_auto_exposure_max_brightness = True
     s.auto_exposure_max_brightness = 4.2
     s.override_auto_exposure_bias = True
@@ -1130,19 +1568,19 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     spawn_mesh(m_spiral, (0, 0, 0), (0, 0, 0), (1, 1, 1), tile_m, "R1_SpiralStaircase")
 
     # 4 dark arched doorway perimeter walls (X=+-700, Y=+-700, exact height 440.0)
-    spawn_mesh(m_arch, (0, -700, 0), (0, 0, 0), (1, 1, 0.91667), tile_w, "R1_ArchN", mat_curve=tile_m)
+    spawn_mesh(m_arch, (0, -700, 0), (0, 0, 0), (1, 1, 1), tile_w, "R1_ArchN", mat_curve=tile_m)
     box(m_box, -510, -700, 220, 420, 70, 440, tile_w)
     box(m_box, 510, -700, 220, 420, 70, 440, tile_w)
 
-    spawn_mesh(m_arch, (0, 700, 0), (0, 0, 0), (1, 1, 0.91667), tile_w, "R1_ArchS", mat_curve=tile_m)
+    spawn_mesh(m_arch, (0, 700, 0), (0, 0, 0), (1, 1, 1), tile_w, "R1_ArchS", mat_curve=tile_m)
     box(m_box, -510, 700, 220, 420, 70, 440, tile_w)
     box(m_box, 510, 700, 220, 420, 70, 440, tile_w)
 
-    spawn_mesh(m_arch, (-700, 0, 0), (0, 0, 90), (1, 1, 0.91667), tile_w, "R1_ArchW", mat_curve=tile_m)
+    spawn_mesh(m_arch, (-700, 0, 0), (0, 0, 90), (1, 1, 1), tile_w, "R1_ArchW", mat_curve=tile_m)
     box(m_box, -700, -510, 220, 70, 420, 440, tile_w)
     box(m_box, -700, 510, 220, 70, 420, 440, tile_w)
 
-    spawn_mesh(m_arch, (700, 0, 0), (0, 0, 90), (1, 1, 0.91667), tile_w, "R1_ArchE", mat_curve=tile_m)
+    spawn_mesh(m_arch, (700, 0, 0), (0, 0, 90), (1, 1, 1), tile_w, "R1_ArchE", mat_curve=tile_m)
     box(m_box, 700, -510, 220, 70, 420, 440, tile_w)
     box(m_box, 700, 510, 220, 70, 420, 440, tile_w)
 
@@ -1185,8 +1623,15 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     box(m_box, 1025, 340, 190, 720, 40, 380, tile_w)
     # Low tiled bench along North wall
     box(m_box, 1030, -280, 34, 580, 80, 68, tile_w, "R3_Bench")
-    # Warm diagonal sunlit shaft across entrance hall & water
-    add_rect_light((960, 260, 280), (0, -28, -58), 280, 200, 580.0, 5200.0, 1350.0, True, 0.65)
+    # Warm diagonal sunlit shaft across entrance hall & water (tightened so it stays out of the dark tunnel)
+    r3_light = add_rect_light((900, 260, 285), (0, -34, -84), 260, 190, 320.0, 5200.0, 780.0, True, 0.40)
+    try:
+        r3_lc = r3_light.rect_light_component
+        r3_lc.set_editor_property("barn_door_angle", 48.0)
+        r3_lc.set_editor_property("barn_door_length", 45.0)
+        r3_lc.set_editor_property("indirect_lighting_intensity", 0.25)
+    except Exception as e:
+        log(f"Room 3 RectLight barn-door note: {e}")
 
     # Semicircular barrel-vault tunnel plunging into total darkness (X:1350..2250)
     spawn_mesh(m_barrel, (1350, 0, 0), (0, 0, 0), (1, 1, 1), tile_w, "R3_BarrelTunnel", mat_curve=tile_m)
@@ -1208,7 +1653,7 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     box(m_box, -420, 820, 20, 560, 240, 76, tile_w, "R4_WalkNW")
     box(m_box, 1120, 820, 20, 1960, 240, 76, tile_w, "R4_WalkNE")
     box(m_box, 0, 890, 20, 280, 100, 76, tile_w, "R4_WalkNMid")
-    box(m_box, -560, 1520, 20, 280, 1160, 76, tile_w, "R4_WalkW")
+    box(m_box, -562.5, 1520, 20, 285, 1160, 76, tile_w, "R4_WalkW")
     box(m_box, 1160, 1310, 20, 1320, 260, 76, tile_w, "R4_Peninsula")
     box(m_box, 1960, 1190, 20, 280, 500, 76, tile_w, "R4_EastLand")
 
@@ -1226,7 +1671,12 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     box(m_box, 2125, 1100, 19.5, 50, 220, 39, tile_w, "R4_StairE_1")
     box(m_box, 2175, 1100, 10.0, 50, 220, 20, tile_w, "R4_StairE_2")
 
-    box(m_box, -720, 1420, 380, 40, 1520, 800, tile_w)
+    # West arched portal leading to Room 7 Cathedral Echo Dome
+    spawn_mesh(m_arch, (-740, 1520, 0), (0, 0, 90), (1, 1, 1), tile_w, "R4_WestEchoArch", mat_curve=tile_m)
+    box(m_box, -740, 1520, 29, 70, 600, 58, tile_w, "R4_WestArchPlinth")
+    box(m_box, -740, 940, 380, 70, 560, 800, tile_w)
+    box(m_box, -740, 2000, 380, 70, 360, 800, tile_w)
+    box(m_box, -740, 1520, 610, 70, 600, 340, tile_w)
     box(m_box, 1400, 700, 370, 1400, 70, 780, tile_w)
     # Upper North fill seals Z=440..760 above lowered R1_ArchS (zero horizontal crack!)
     box(m_box, 0, 700, 600, 1400, 70, 320, tile_w, "R4_NorthUpperFill")
@@ -1234,7 +1684,7 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     box(m_box, 2100, 1100, -10, 70, 600, 20, tile_w, "R4_EastArchPlinth")
     box(m_box, 2100, 750, 370, 70, 100, 780, tile_w)
     box(m_box, 2100, 1790, 380, 70, 780, 800, tile_w)
-    box(m_box, 2100, 1100, 630, 70, 600, 300, tile_w)
+    box(m_box, 2100, 1100, 610, 70, 600, 340, tile_w)
     box(m_box, 700, 1220, 760, 2880, 1080, 40, tile_w, "R4_Ceiling")
     box(m_box, 700, 2110, 82, 2880, 75, 200, tile_w, "R4_SouthKnee")
     # SM_SlantedSkylightWall slopes toward -Y in UE5 -> yaw=0 faces Room 4 interior cleanly (inner miter Y=1678, Z=740)!
@@ -1314,6 +1764,47 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
     add_rect_light((420, -1110, 820), (0, 18, -35), 520, 520, 220.0, 6400.0, 2400.0, False, 0.25)
     add_rect_light((70, -1110, 920), (0, -68, 45), 760, 760, 240.0, 6200.0, 2200.0, True, 0.20)
 
+    # ---------------- ROOM 7 — SW WING: CATHEDRAL ECHO DOME ROTUNDA ----------------
+    # Dry vaulted connector corridor from R4_WestEchoArch (X:-960..-775, Y:1400..1640)
+    box(m_box, -867.5, 1520, 20, 185, 260, 76, tile_w, "R7_CorridorFloor")
+    box(m_box, -867.5, 1380, 180, 220, 40, 360, tile_w, "R7_CorridorWallN")
+    box(m_box, -867.5, 1660, 180, 220, 40, 360, tile_w, "R7_CorridorWallS")
+    box(m_box, -867.5, 1520, 340, 220, 320, 40, tile_w, "R7_CorridorCeil")
+
+    # Echo Dome Pool Basin (center -1640, 1520, 1400x1400, floor top Z=-32 -> 74cm waist-deep water)
+    box(m_box, -1640, 1520, -52, 1400, 1400, 40, tile_w, "R7_PoolFloor")
+    # 4 perimeter dry colonnade walkways (top Z=58, width 180cm)
+    box(m_box, -1050, 1520, 20, 180, 1400, 76, tile_w, "R7_WalkE")
+    box(m_box, -2230, 1520, 20, 180, 1400, 76, tile_w, "R7_WalkW")
+    box(m_box, -1640, 930, 20, 1000, 180, 76, tile_w, "R7_WalkN")
+    box(m_box, -1640, 2110, 20, 1000, 180, 76, tile_w, "R7_WalkS")
+    # Submerged entry steps (East & West)
+    for i, top_z in enumerate([39.0, 20.0, 1.0]):
+        sz = top_z + 32.0
+        box(m_box, -1165 - i * 50, 1520, -32.0 + sz * 0.5, 50, 240, sz, tile_w, f"R7_StairE_{i}")
+        box(m_box, -2115 + i * 50, 1520, -32.0 + sz * 0.5, 50, 240, sz, tile_w, f"R7_StairW_{i}")
+    # Central dry pedestal dais under the open circular oculus
+    box(m_box, -1640, 1520, -5, 360, 360, 54, tile_w, "R7_CenterPlinth")
+    box(m_box, -1640, 1520, 36, 240, 240, 28, tile_w, "R7_CenterDais")
+    # 4 outer enclosure walls (Z=0..760)
+    box(m_box, -2340, 1520, 380, 40, 1440, 760, tile_w, "R7_WallW")
+    box(m_box, -1640, 820, 380, 1440, 40, 760, tile_w, "R7_WallN")
+    box(m_box, -1640, 2220, 380, 1440, 40, 760, tile_w, "R7_WallS")
+    box(m_box, -960, 1110, 380, 40, 580, 760, tile_w, "R7_WallE_N")
+    box(m_box, -960, 1930, 380, 40, 580, 760, tile_w, "R7_WallE_S")
+    box(m_box, -960, 1520, 550, 40, 240, 420, tile_w, "R7_WallE_Top")
+    # 8 monolithic perimeter columns (Z=0..760)
+    for cx_r7 in [-2190, -1640, -1090]:
+        for cy_r7 in [970, 1520, 2070]:
+            if cx_r7 == -1640 and cy_r7 == 1520:
+                continue
+            spawn_mesh(m_col, (cx_r7, cy_r7, 0), (0, 0, 0), (1.1, 1.1, 1.52), tile_m, f"R7_Col_{cx_r7}_{cy_r7}")
+    # Echo Dome ceiling slab with open circular oculus drum (Z=760..940)
+    spawn_mesh(m_echo_ceil, (-1640, 1520, 0), (0, 0, 0), (1, 1, 1), tile_w, "R7_EchoDomeCeiling", mat_curve=tile_m)
+    # 2 RectLights -> total 18 RectLights wired to BP_EnvironmentController
+    add_rect_light((-1640, 1520, 890), (0, -90, 0), 420, 420, 420.0, 6200.0, 1900.0, True, 0.55)
+    add_rect_light((-1640, 1520, 420), (0, -65, 45), 360, 360, 65.0, 5900.0, 1400.0, False, 0.15)
+
     # ---------------- EXACT NON-OVERLAPPING SINGLE-LAYER WATER PLANES ----------------
     w_main = spawn_mesh(plane_mesh, (0, 0, 42), (0, 0, 0), (14.0, 14.0, 1.0), water_mat, "Water_Main", unreal.ComponentMobility.MOVABLE)
     disable_collision(w_main)
@@ -1324,6 +1815,7 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
         ("Water_Room3_Turn", (2340, 810, 42), (4.8, 9.4, 1.0)),
         ("Water_Room4", (690, 1400, 42), (28.2, 14.0, 1.0)),
         ("Water_Room5", (-1350, 0, 42), (13.0, 11.0, 1.0)),
+        ("Water_Room7", (-1640, 1520, 42), (10.4, 10.4, 1.0)),
     ]:
         wp = spawn_mesh(plane_mesh, w_loc, (0, 0, 0), w_sc, water_mat, w_lbl, unreal.ComponentMobility.MOVABLE)
         disable_collision(wp)
@@ -1331,6 +1823,29 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
 
     w_sky = spawn_mesh(plane_mesh, (70, -1110, 554), (0, 0, 0), (11.04, 11.04, 1.0), water_mat, "Water_SkyPool", unreal.ComponentMobility.MOVABLE)
     disable_collision(w_sky)
+
+    # ---------------- MINIMALIST ARCHITECTURAL PROPS ----------------
+    for lbl, loc, yaw in [
+        ("Prop_Ladder_R4", (780, 940, 58), 90),
+        ("Prop_Ladder_R5", (-1090, -180, 50), 180),
+        ("Prop_Ladder_R6", (620, -1320, 560), 180),
+    ]:
+        spawn_mesh(m_ladder, loc, (0, 0, yaw), (1, 1, 1), mats["chrome"], lbl)
+    for lbl, loc, yaw in [
+        ("Prop_Chair_R4", (-570, 1780, 58), -28),
+        ("Prop_Chair_R6", (780, -820, 560), 155),
+    ]:
+        spawn_mesh(m_chair, loc, (0, 0, yaw), (1, 1, 1), mats["plastic_chair"], lbl)
+    spawn_mesh(m_wheel, (1160, 315, 165), (0, 0, 0), (0.7, 0.7, 0.7), mats["aluminum"], "Prop_SluiceWheel_R3")
+    for lbl, loc in [
+        ("Prop_Drain_R1", (420, -420, 0.4)),
+        ("Prop_Drain_R2", (280, -1480, 0.4)),
+        ("Prop_Drain_R4", (-360, 820, 58.4)),
+        ("Prop_Drain_R6", (840, -1380, 560.4)),
+        ("Prop_Drain_R7", (-1050, 1280, 58.4)),
+    ]:
+        gr = spawn_mesh(plane_mesh, loc, (0, 0, 0), (0.48, 0.48, 1.0), mats["drain_grate"], lbl)
+        disable_collision(gr)
 
     # ---------------- PLAYER START (Room 1 Image 5 Spiral Column Vista) ----------------
     ps = actor_sub.spawn_actor_from_class(unreal.PlayerStart, unreal.Vector(-440, 440, 125), unreal.Rotator(roll=0, pitch=0, yaw=-45))
@@ -1374,6 +1889,7 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
         log("Spawned spatialized Ambient_DarkTunnel at (1850, 0, 140)")
 
     # ---------------- WATER PHYSICS, RIPPLES & FOOTSTEP AUDIO CONTROLLER ----------------
+    wc = None
     if bp_water_ctrl:
         wc = actor_sub.spawn_actor_from_class(bp_water_ctrl.generated_class(), unreal.Vector(0, 0, 0))
         wc.set_actor_label("PoolWater_PhysicsAndAudioController")
@@ -1384,36 +1900,152 @@ def build_level(meshes, mats, audio_map, bp_water_ctrl=None, bp_buoy=None):
         wc.set_editor_property("WaterActorRoom4", w_planes["Water_Room4"])
         wc.set_editor_property("WaterActorRoom5", w_planes["Water_Room5"])
         wc.set_editor_property("WaterActorSouth", w_sky)
-        log("Spawned PoolWater_PhysicsAndAudioController linked to all 7 water planes across 6 rooms")
+        wc.set_editor_property("WaterActorRoom7", w_planes["Water_Room7"])
+        log("Spawned PoolWater_PhysicsAndAudioController linked to all 8 water planes across 7 rooms")
 
-    # ---------------- SINGLE SUBTLE FLOATING SPHERE (Room 4) ----------------
+    # ---------------- 4 INTERACTIVE FLOATING POOL BALLS ----------------
     if bp_buoy:
-        buoy = actor_sub.spawn_actor_from_class(bp_buoy.generated_class(), unreal.Vector(360.0, 1620.0, 44.0))
-        buoy.set_actor_label("FloatingBuoy_0")
-        buoy.set_editor_property("WaterZ", 42.0)
-        buoy.set_editor_property("FloatPhase", 0.0)
-        log("Spawned 1 subtle FloatingBuoy_0 in Room 4")
+        buoy_specs = [
+            ("FloatingBuoy_R4_Ivory", (360.0, 1620.0, 44.0), 42.0, 0.0, 0.44, mats["ball_ivory"]),
+            ("FloatingBuoy_R4_Aqua", (920.0, 1780.0, 44.0), 42.0, 1.8, 0.34, mats["ball_aqua"]),
+            ("FloatingBuoy_R6_Coral", (-140.0, -1180.0, 556.0), 554.0, 3.1, 0.42, mats["ball_coral"]),
+            ("FloatingBuoy_R7_Ivory", (-1420.0, 1720.0, 44.0), 42.0, 4.4, 0.48, mats["ball_ivory"]),
+        ]
+        for b_lbl, b_loc, b_wz, b_ph, b_sc, b_mat in buoy_specs:
+            buoy = actor_sub.spawn_actor_from_class(bp_buoy.generated_class(), unreal.Vector(*b_loc))
+            buoy.set_actor_label(b_lbl)
+            buoy.set_editor_property("WaterZ", float(b_wz))
+            buoy.set_editor_property("FloatPhase", float(b_ph))
+            if wc is not None:
+                buoy.set_editor_property("WaterCtrl", wc)
+            b_comp = buoy.get_component_by_class(unreal.StaticMeshComponent)
+            if b_comp is not None:
+                b_comp.set_material(0, b_mat)
+                b_comp.set_editor_property("relative_scale3d", unreal.Vector(b_sc, b_sc, b_sc))
+        log(f"Spawned {len(buoy_specs)} interactive floating buoys linked to WaterCtrl")
+
+    # ---------------- 3 AMBIENT CEILING DRIPPERS ----------------
+    if bp_drip:
+        drip_specs = [
+            ("CeilingDrip_R3", (1310.0, -80.0, 378.0), 378.0, 42.0, 4.2),
+            ("CeilingDrip_R4", (1100.0, 1080.0, 738.0), 738.0, 42.0, 5.4),
+            ("CeilingDrip_R7", (-1490.0, 1520.0, 920.0), 920.0, 42.0, 3.8),
+        ]
+        for d_lbl, d_loc, d_sz, d_wz, d_iv in drip_specs:
+            dr = actor_sub.spawn_actor_from_class(bp_drip.generated_class(), unreal.Vector(*d_loc))
+            dr.set_actor_label(d_lbl)
+            dr.set_editor_property("StartZ", float(d_sz))
+            dr.set_editor_property("WaterZ", float(d_wz))
+            dr.set_editor_property("DropInterval", float(d_iv))
+            if wc is not None:
+                dr.set_editor_property("WaterCtrl", wc)
+        log(f"Spawned {len(drip_specs)} ambient ceiling drippers")
+
+    # ---------------- HANDHELD FLASHLIGHT & PHOTO MODE PPV ----------------
+    flashlight = actor_sub.spawn_actor_from_class(unreal.SpotLight, unreal.Vector(-440, 440, 140), unreal.Rotator(0, 0, -45))
+    flashlight.set_actor_label("Flashlight_Handheld")
+    flc = flashlight.spot_light_component
+    flc.set_mobility(unreal.ComponentMobility.MOVABLE)
+    flc.set_editor_property("intensity", 3200.0)
+    flc.set_editor_property("inner_cone_angle", 12.0)
+    flc.set_editor_property("outer_cone_angle", 32.0)
+    flc.set_editor_property("attenuation_radius", 2400.0)
+    flc.set_editor_property("use_temperature", True)
+    flc.set_editor_property("temperature", 5200.0)
+    flc.set_editor_property("cast_shadows", True)
+    flc.set_editor_property("volumetric_scattering_intensity", 0.55)
+    flc.set_visibility(False, False)
+
+    ppv_photo = actor_sub.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0, 0, 200))
+    ppv_photo.set_actor_label("PPV_PhotoDoF")
+    ppv_photo.unbound = True
+    ppv_photo.priority = 5.0
+    ppv_photo.blend_weight = 0.0
+    ps_p = ppv_photo.settings
+    ps_p.override_depth_of_field_fstop = True
+    ps_p.depth_of_field_fstop = 2.0
+    ps_p.override_depth_of_field_focal_distance = True
+    ps_p.depth_of_field_focal_distance = 420.0
+    ps_p.override_vignette_intensity = True
+    ps_p.vignette_intensity = 0.30
+
+    # ---------------- RAIN CURTAIN SHEETS (strictly open-air / exterior windows) ----------------
+    rain_mat = mats.get("rain_streak")
+    if rain_mat:
+        rain_specs = [
+            # Outside Room 6 open North (Y<-1700) & West (X<-520) perimeter (strictly outside roof & above 1F ceilings Z=468)
+            ("Rain_SkyPool_N_Near", (240, -1800, 880), (90, 0, 0), (20.0, 7.2, 1.0)),
+            ("Rain_SkyPool_N_Far", (240, -2080, 880), (90, 0, 0), (24.0, 7.2, 1.0)),
+            ("Rain_SkyPool_W_Near", (-620, -650, 880), (90, 0, 90), (26.0, 7.2, 1.0)),
+            ("Rain_SkyPool_W_Far", (-900, -650, 880), (90, 0, 90), (29.0, 7.2, 1.0)),
+            # Outside Room 2 circular ocean window
+            ("Rain_R2_Near", (0, -2160, 250), (90, 0, 0), (8.4, 4.4, 1.0)),
+            ("Rain_R2_Far", (0, -2380, 250), (90, 0, 0), (8.4, 4.4, 1.0)),
+            # Outside Room 4 slanted skylights
+            ("Rain_R4_Skylights", (700, 2240, 440), (90, 0, 0), (27.0, 6.8, 1.0)),
+            # Outside Room 5 plaster arched windows
+            ("Rain_R5_Near", (-1425, -660, 240), (90, 0, 0), (11.0, 4.4, 1.0)),
+            ("Rain_R5_Far", (-1425, -820, 240), (90, 0, 0), (11.0, 4.4, 1.0)),
+        ]
+        for lbl, loc, rot, sc_xyz in rain_specs:
+            rp = spawn_mesh(plane_mesh, loc, rot, sc_xyz, rain_mat, lbl, unreal.ComponentMobility.MOVABLE)
+            disable_collision(rp)
+        log(f"Spawned {len(rain_specs)} translucent exterior rain curtain planes")
+
+    # ---------------- 24H TIME-OF-DAY & 4-WEATHER CONTROLLER ----------------
+    ec = None
+    if bp_env_ctrl:
+        ec = actor_sub.spawn_actor_from_class(bp_env_ctrl.generated_class(), unreal.Vector(0, 0, 0))
+        ec.set_actor_label("PoolCore_EnvironmentController")
+        ec.set_editor_property("SunLight", sun)
+        ec.set_editor_property("SkyLightActor", sky)
+        ec.set_editor_property("SkyAtmosActor", sa)
+        ec.set_editor_property("HeightFogActor", fog)
+        ec.set_editor_property("EnvMPC", env_mpc)
+        for idx, (rl_actor, rl_base) in enumerate(_LEVEL_RECT_LIGHTS[:build_env_system.ENV_RECT_LIGHT_COUNT]):
+            ec.set_editor_property(f"RectLight_{idx:02d}", rl_actor)
+            ec.set_editor_property(f"BaseInt_{idx:02d}", float(rl_base))
+        log(f"Spawned PoolCore_EnvironmentController linked to {len(_LEVEL_RECT_LIGHTS)} RectLights + Sun/Sky/Fog/MPC")
+
+    # ---------------- FLASHLIGHT, PHOTO MODE & ESC/TAB SETTINGS CONTROLLER ----------------
+    if bp_feat_ctrl:
+        fc = actor_sub.spawn_actor_from_class(bp_feat_ctrl.generated_class(), unreal.Vector(0, 0, 0))
+        fc.set_actor_label("PoolCore_PlayerFeatures")
+        if ec is not None:
+            fc.set_editor_property("EnvCtrl", ec)
+        if wc is not None:
+            fc.set_editor_property("WaterCtrl", wc)
+        fc.set_editor_property("FlashlightActor", flashlight)
+        fc.set_editor_property("PhotoPPV", ppv_photo)
+        log("Spawned PoolCore_PlayerFeatures linked to Env/Water/Flashlight/PhotoPPV")
 
     unreal.EditorLoadingAndSavingUtils.save_map(
         level_sub.get_editor_world() if hasattr(level_sub, "get_editor_world") else unreal.EditorLevelLibrary.get_editor_world(),
         MAP_PATH,
     )
     editor_lib.save_directory("/Game/PoolCore", only_if_is_dirty=False, recursive=True)
-    log("Lvl_PoolCore (6-room iconic Poolrooms) built and saved cleanly!")
+    log("Lvl_PoolCore (7-room Poolrooms v1.1.0) built and saved cleanly!")
 
 
 def main():
-    log("=== Starting UE 5.9 POOL CORE 6-Room Build ===")
+    log("=== Starting UE 5.9 POOL CORE v1.1.0 7-Room Build ===")
     unreal.EditorLoadingAndSavingUtils.new_blank_map(False)
     tex = import_textures()
     meshes = import_meshes()
     audio_map = build_water_system.import_all_audio()
-    mats = create_materials(tex)
+    master_mix = build_player_features.create_master_sound_mix()
+    env_mpc = build_env_system.create_env_mpc()
+    mats = create_materials(tex, env_mpc)
     droplet_mat = build_water_system.create_splash_droplet_material()
     bp_splash = build_water_system.create_bp_water_splash(droplet_mat)
-    bp_buoy = build_water_system.create_bp_floating_buoy(mats["porcelain_mesh"])
     bp_water_ctrl = build_water_system.create_bp_water_controller(audio_map, bp_splash)
-    build_level(meshes, mats, audio_map, bp_water_ctrl, bp_buoy)
+    bp_buoy = build_water_system.create_bp_floating_buoy(mats["ball_ivory"], bp_water_ctrl)
+    bp_drip = build_water_system.create_bp_ceiling_drip(droplet_mat, audio_map, bp_water_ctrl)
+    bp_env_ctrl = build_env_system.create_bp_env_controller(audio_map, env_mpc)
+    bp_feat_ctrl = build_player_features.create_bp_player_features(bp_env_ctrl, bp_water_ctrl, audio_map, master_mix)
+    bp_hud = build_env_system.create_bp_poolcore_hud(bp_env_ctrl, bp_feat_ctrl)
+    build_env_system.attach_hud_to_gamemode(bp_hud)
+    build_level(meshes, mats, audio_map, bp_water_ctrl, bp_buoy, bp_drip, bp_env_ctrl, bp_feat_ctrl, env_mpc)
     log("=== BUILD COMPLETE ===")
 
 
